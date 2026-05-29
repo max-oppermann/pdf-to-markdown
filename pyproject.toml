@@ -1,0 +1,26 @@
+[project]
+name = "pdf-to-markdown"
+version = "0.1.0"
+description = "Convert the single PDF in this folder into compact Markdown for Obsidian and LLM use."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Max Oppermann", email = "oppermann-max@gmx.de" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "pymupdf4llm>=1.27.2.3",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Text Processing :: Markup :: Markdown",
+]
+
+[project.scripts]
+pdf-to-markdown = "pdf_to_markdown.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.11.16,<0.12.0"]
+build-backend = "uv_build"
