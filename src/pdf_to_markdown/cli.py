@@ -18,7 +18,7 @@ import pymupdf4llm
 DEFAULT_VAULT = Path(
     os.environ.get(
         "PDF_TO_MARKDOWN_VAULT",
-        "~/Obsidian Vault/03 Notes/03.03 Processed PDFs",
+        "~/Obsidian Vault/04 raw sources",
     )
 )
 BAD_UNICODE = "\ufffd"

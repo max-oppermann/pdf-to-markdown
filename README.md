@@ -45,8 +45,8 @@ uv run pdf-to-markdown
 ```
 
 If neither `--vault` nor `PDF_TO_MARKDOWN_VAULT` is set, the tool defaults to
-`~/Obsidian Vault/03 Notes/03.03 Processed PDFs`, which matches the author's
-personal Obsidian folder structure.
+`~/Obsidian Vault/04 raw sources`, which matches my personal Obsidian folder
+structure.
 
 The command writes a Markdown version of the PDF and moves it into the target
 folder. If a note with the same name already exists, the new note gets a
