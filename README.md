@@ -46,6 +46,19 @@ To put the file somewhere else, such as an Obsidian vault, name an existing fold
 uv run pdf-to-markdown --vault "/path/to/your/Obsidian Vault"
 ```
 
+### One file per chapter
+
+```bash
+uv run pdf-to-markdown --split-chapters --author "Raap, C." --title "Wehrrecht"
+```
+
+This writes files such as `Raap, C. - Wehrrecht - Kapitel 01 - Amtshaftung.md` into a
+folder named after the PDF. The chapters come from the PDF's bookmarks, which must
+name them like `Kapitel 1 ...`, `Chapter 1 ...` or `1. ...`, and each chapter must
+start on a new page. Everything that is not a numbered chapter is left out: cover,
+preface, table of contents, index. Without `--author` and `--title`, the PDF's own
+metadata is used.
+
 ## Options
 
 ```bash
@@ -53,6 +66,7 @@ uv run pdf-to-markdown --overwrite
 uv run pdf-to-markdown --keep-page-headers
 uv run pdf-to-markdown --force-ocr
 uv run pdf-to-markdown --vault "/path/to/other/folder"
+uv run pdf-to-markdown --split-chapters
 ```
 
 - `--overwrite` replaces an existing Markdown file with the same name.
@@ -60,6 +74,7 @@ uv run pdf-to-markdown --vault "/path/to/other/folder"
 - `--force-ocr` runs OCR on every page and replaces text from earlier OCR. Use it
   for scans that came with a poor text layer. Native text is kept.
 - `--vault` puts the Markdown file in another existing folder instead.
+- `--split-chapters` writes one file per chapter, as described above.
 
 ## PDF Extraction Notes
 

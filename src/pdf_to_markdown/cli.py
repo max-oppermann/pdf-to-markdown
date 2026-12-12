@@ -16,6 +16,7 @@ import pymupdf4llm
 from pymupdf4llm.ocr import OCRMode
 
 from . import ocr
+from .chapters import Chapter, chapter_markdown, find_chapters
 from .glyph_repair import BAD_UNICODE, BASE_FLAGS, expand_ligatures, repair_glyphs
 
 
@@ -72,6 +73,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--force-ocr",
         action="store_true",
         help="Use OCR for every page and replace text from earlier OCR. Slower.",
+    )
+    parser.add_argument(
+        "--split-chapters",
+        action="store_true",
+        help=(
+            "Write one Markdown file per chapter into a folder named after the PDF. "
+            "Needs a PDF with bookmarks. Leaves out everything that is not a "
+            "chapter, such as the table of contents and the index."
+        ),
+    )
+    parser.add_argument(
+        "--author",
+        help="Author for the chapter files. Defaults to the PDF's metadata.",
+    )
+    parser.add_argument(
+        "--title",
+        help="Book title for the chapter files. Defaults to the PDF's metadata.",
     )
     return parser
 
@@ -144,11 +162,17 @@ def yaml_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def add_frontmatter(markdown: str, pdf_path: Path) -> str:
+def add_frontmatter(
+    markdown: str, pdf_path: Path, details: dict[str, str | int] | None = None
+) -> str:
     converted_at = datetime.now().astimezone().isoformat(timespec="seconds")
     frontmatter = "\n".join(
         [
             "---",
+            *(
+                f"{key}: {yaml_string(value) if isinstance(value, str) else value}"
+                for key, value in (details or {}).items()
+            ),
             f"source_pdf: {yaml_string(pdf_path.name)}",
             f"converted_at: {yaml_string(converted_at)}",
             'converter: "pymupdf4llm"',
@@ -159,13 +183,32 @@ def add_frontmatter(markdown: str, pdf_path: Path) -> str:
     return frontmatter + markdown
 
 
-def convert_pdf_to_markdown(
+def footnotes_taken_for_footers(page: pymupdf.Page, chunk: dict) -> str:
+    """Recover footnotes that layout analysis omits as page footers.
+
+    This happens when a page has just one footnote. Unlike a footer, it starts with
+    a number that is cited in the text of the page.
+    """
+    notes = ""
+    for box in chunk["page_boxes"]:
+        if box["class"] != "page-footer":
+            continue
+        text = " ".join(page.get_textbox(box["bbox"]).split())
+        number = re.match(r"(\d+) \S", text)
+        if number and f"<sup>{number[1]}</sup>" in chunk["text"]:
+            notes += f"> {text}\n\n"
+    return notes
+
+
+def convert_pdf_pages(
     pdf_path: Path,
     *,
     force_ocr: bool,
     keep_page_headers: bool,
     show_progress: bool,
-) -> str:
+) -> list[str]:
+    """The Markdown of each page."""
+
     def ocr_page_without_text(page: pymupdf.Page, **options) -> None:
         # Pages with text of their own can still contain figures. Reading those
         # would add stray labels and headings to the note.
@@ -174,19 +217,26 @@ def convert_pdf_to_markdown(
         if garbled or not has_substantive_text(text):
             ocr.ocr_page(page, **options)
 
-    def extract(document: pymupdf.Document, ocr_mode: OCRMode) -> str:
+    def extract(document: pymupdf.Document, ocr_mode: OCRMode) -> list[str]:
         forced = ocr_mode == OCRMode.FORCE_DROP_OLD
-        return pymupdf4llm.to_markdown(
+        chunks = pymupdf4llm.to_markdown(
             document,
             embed_images=False,
             footer=keep_page_headers,
             header=keep_page_headers,
             ignore_images=True,
             ocr_function=ocr.ocr_page if forced else ocr_page_without_text,
+            page_chunks=True,
             show_progress=show_progress,
             use_ocr=ocr_mode,
             write_images=False,
         )
+        if keep_page_headers:
+            return [chunk["text"] for chunk in chunks]
+        return [
+            chunk["text"] + footnotes_taken_for_footers(page, chunk)
+            for page, chunk in zip(document, chunks, strict=True)
+        ]
 
     with pymupdf.open(pdf_path) as document:
         repair = repair_glyphs(document)
@@ -196,21 +246,36 @@ def convert_pdf_to_markdown(
             print(f"Repaired unreadable glyphs: {found}")
 
         if force_ocr:
-            markdown = extract(document, OCRMode.FORCE_DROP_OLD)
+            pages = extract(document, OCRMode.FORCE_DROP_OLD)
         else:
             # OCR runs only on pages that have no usable text of their own.
-            markdown = extract(document, OCRMode.SELECT_KEEP_OLD)
-            if not has_substantive_text(markdown):
-                markdown = extract(document, OCRMode.FORCE_DROP_OLD)
+            pages = extract(document, OCRMode.SELECT_KEEP_OLD)
+            if not has_substantive_text("".join(pages)):
+                pages = extract(document, OCRMode.FORCE_DROP_OLD)
 
-    markdown = expand_ligatures(markdown)
+    return [expand_ligatures(page) for page in pages]
+
+
+def warn_about_unreadable(markdown: str) -> None:
     if unreadable := markdown.count(BAD_UNICODE):
         print(
             f"Warning: {unreadable} unreadable characters remain, marked as "
-            f"{BAD_UNICODE} in the note. --force-ocr may recover them.",
+            f"{BAD_UNICODE} in the output. --force-ocr may recover them.",
             file=sys.stderr,
         )
-    return add_frontmatter(compact_markdown(markdown), pdf_path)
+
+
+def safe_file_name(name: str) -> str:
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", name)
+    return " ".join(name.split())[:200].rstrip(" .")
+
+
+def read_book_details(pdf_path: Path) -> tuple[list[Chapter], str, str]:
+    """The chapters, author and title that the PDF itself declares."""
+    with pymupdf.open(pdf_path) as document:
+        chapters = find_chapters(document.get_toc(), document.page_count)
+        metadata = document.metadata or {}
+    return chapters, metadata.get("author") or "", metadata.get("title") or ""
 
 
 def write_then_move(markdown: str, source_dir: Path, destination: Path) -> None:
@@ -234,6 +299,65 @@ def write_then_move(markdown: str, source_dir: Path, destination: Path) -> None:
             temp_path.unlink(missing_ok=True)
 
 
+def convert_with_options(pdf_path: Path, args: argparse.Namespace) -> list[str]:
+    return convert_pdf_pages(
+        pdf_path,
+        force_ocr=args.force_ocr,
+        keep_page_headers=args.keep_page_headers,
+        show_progress=not args.no_progress,
+    )
+
+
+def write_chapters(pdf_path: Path, target_dir: Path, args: argparse.Namespace) -> int:
+    chapters, author, title = read_book_details(pdf_path)
+    author = args.author or author
+    title = args.title or title
+    if not chapters:
+        raise ConversionError(
+            f"{pdf_path.name} has no bookmarks for numbered chapters, so it cannot "
+            "be split."
+        )
+    if not author or not title:
+        raise ConversionError(
+            "The PDF does not name its author and title. Use --author and --title."
+        )
+
+    folder = target_dir / pdf_path.stem
+    digits = max(2, len(str(max(chapter.number for chapter in chapters))))
+    names = [
+        safe_file_name(
+            f"{author} - {title} - {chapter.label} {chapter.number:0{digits}} - "
+            f"{chapter.name}"
+        )
+        + ".md"
+        for chapter in chapters
+    ]
+    existing = [name for name in names if (folder / name).exists()]
+    if existing and not args.overwrite:
+        raise ConversionError(
+            f"{len(existing)} chapter files already exist in {folder}. "
+            "Use --overwrite to replace them."
+        )
+
+    pages = convert_with_options(pdf_path, args)
+    folder.mkdir(exist_ok=True)
+    markdowns = [chapter_markdown(chapter, pages) for chapter in chapters]
+    warn_about_unreadable("".join(markdowns))
+    for chapter, name, markdown in zip(chapters, names, markdowns):
+        details = {
+            "author": author,
+            "book_title": title,
+            "chapter": chapter.number,
+            "chapter_title": chapter.name,
+        }
+        note = add_frontmatter(compact_markdown(markdown), pdf_path, details)
+        write_then_move(note, folder, folder / name)
+
+    print(f"Converted {pdf_path.name}")
+    print(f"{len(chapters)} chapter files: {folder}")
+    return 0
+
+
 def run(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -244,15 +368,15 @@ def run(argv: list[str] | None = None) -> int:
         raise ConversionError(f"Destination folder does not exist: {target_dir}")
 
     pdf_path = discover_single_pdf(source_dir)
+    if args.split_chapters:
+        return write_chapters(pdf_path, target_dir, args)
+
     note_name = f"{pdf_path.stem}.md"
     destination = next_available_note_path(target_dir, note_name, args.overwrite)
 
-    markdown = convert_pdf_to_markdown(
-        pdf_path,
-        force_ocr=args.force_ocr,
-        keep_page_headers=args.keep_page_headers,
-        show_progress=not args.no_progress,
-    )
+    markdown = "".join(convert_with_options(pdf_path, args))
+    warn_about_unreadable(markdown)
+    markdown = add_frontmatter(compact_markdown(markdown), pdf_path)
     write_then_move(markdown, source_dir, destination)
 
     print(f"Converted {pdf_path.name}")

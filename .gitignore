@@ -7,5 +7,7 @@ dist/
 
 *.pdf
 /*.md
+# Chapter folders from --split-chapters
+/*/*.md
 !/README.md
 .DS_Store
