@@ -12,7 +12,12 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
+import pymupdf
 import pymupdf4llm
+from pymupdf4llm.ocr import OCRMode
+
+from . import ocr
+from .glyph_repair import BAD_UNICODE, BASE_FLAGS, expand_ligatures, repair_glyphs
 
 
 DEFAULT_VAULT = Path(
@@ -21,18 +26,11 @@ DEFAULT_VAULT = Path(
         "~/Obsidian Vault/04 raw sources",
     )
 )
-BAD_UNICODE = "\ufffd"
+MAX_UNREADABLE_SHARE = 0.1
 OMITTED_PICTURE_PATTERN = re.compile(
     r"^\*\*==> picture \[[^\n]*\] intentionally omitted <==\*\*\s*$",
     re.MULTILINE,
 )
-LIGATURE_TRANSLATIONS = {
-    ord("\ufb00"): "ff",
-    ord("\ufb01"): "fi",
-    ord("\ufb02"): "fl",
-    ord("\ufb03"): "ffi",
-    ord("\ufb04"): "ffl",
-}
 
 
 class ConversionError(Exception):
@@ -81,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force-ocr",
         action="store_true",
-        help="Use OCR for every page. Slower, but useful for scanned PDFs.",
+        help="Use OCR for every page and replace text from earlier OCR. Slower.",
     )
     return parser
 
@@ -146,16 +144,6 @@ def compact_markdown(markdown: str) -> str:
     return "\n".join(compacted).strip() + "\n"
 
 
-def repair_ligature_artifacts(markdown: str) -> str:
-    markdown = markdown.translate(LIGATURE_TRANSLATIONS)
-    markdown = markdown.replace(BAD_UNICODE * 4, "ffl")
-    markdown = markdown.replace(BAD_UNICODE * 3, "ffi")
-    markdown = markdown.replace(BAD_UNICODE * 2, "fi")
-    markdown = re.sub(f"{BAD_UNICODE}(?=i)", "ff", markdown)
-    markdown = re.sub(f"{BAD_UNICODE}(?=[fl])", "f", markdown)
-    return markdown.replace(BAD_UNICODE, "")
-
-
 def has_substantive_text(markdown: str) -> bool:
     return sum(1 for character in markdown if character.isalnum()) >= 80
 
@@ -186,27 +174,50 @@ def convert_pdf_to_markdown(
     keep_page_headers: bool,
     show_progress: bool,
 ) -> str:
-    def extract(*, use_ocr: bool, force_ocr_run: bool) -> str:
+    def ocr_page_without_text(page: pymupdf.Page, **options) -> None:
+        # Pages with text of their own can still contain figures. Reading those
+        # would add stray labels and headings to the note.
+        text = page.get_text(flags=BASE_FLAGS)
+        garbled = text.count(BAD_UNICODE) > MAX_UNREADABLE_SHARE * len(text)
+        if garbled or not has_substantive_text(text):
+            ocr.ocr_page(page, **options)
+
+    def extract(document: pymupdf.Document, ocr_mode: OCRMode) -> str:
+        forced = ocr_mode == OCRMode.FORCE_DROP_OLD
         return pymupdf4llm.to_markdown(
-            str(pdf_path),
+            document,
             embed_images=False,
             footer=keep_page_headers,
-            force_ocr=force_ocr_run,
             header=keep_page_headers,
             ignore_images=True,
+            ocr_function=ocr.ocr_page if forced else ocr_page_without_text,
             show_progress=show_progress,
-            use_ocr=use_ocr,
+            use_ocr=ocr_mode,
             write_images=False,
         )
 
-    if force_ocr:
-        markdown = extract(use_ocr=True, force_ocr_run=True)
-    else:
-        markdown = extract(use_ocr=False, force_ocr_run=False)
-        if not has_substantive_text(markdown):
-            markdown = extract(use_ocr=True, force_ocr_run=True)
+    with pymupdf.open(pdf_path) as document:
+        repair = repair_glyphs(document)
+        document = repair.document
+        if repair.glyphs:
+            found = ", ".join(sorted(set(repair.glyphs.values())))
+            print(f"Repaired unreadable glyphs: {found}")
 
-    markdown = repair_ligature_artifacts(markdown)
+        if force_ocr:
+            markdown = extract(document, OCRMode.FORCE_DROP_OLD)
+        else:
+            # OCR runs only on pages that have no usable text of their own.
+            markdown = extract(document, OCRMode.SELECT_KEEP_OLD)
+            if not has_substantive_text(markdown):
+                markdown = extract(document, OCRMode.FORCE_DROP_OLD)
+
+    markdown = expand_ligatures(markdown)
+    if unreadable := markdown.count(BAD_UNICODE):
+        print(
+            f"Warning: {unreadable} unreadable characters remain, marked as "
+            f"{BAD_UNICODE} in the note. --force-ocr may recover them.",
+            file=sys.stderr,
+        )
     return add_frontmatter(compact_markdown(markdown), pdf_path)
 
 

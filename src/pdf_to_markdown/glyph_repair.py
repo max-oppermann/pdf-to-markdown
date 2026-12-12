@@ -1,0 +1,444 @@
+"""Repair characters that a PDF's fonts map to the wrong text, or to none.
+
+Some PDFs draw a glyph correctly but do not say which letters it stands for, so
+every extractor returns "e\N{REPLACEMENT CHARACTER}orts" for "efforts". Which
+glyphs are affected differs from file to file, so instead of guessing we look:
+
+1. Find the words that contain an unreadable glyph.
+2. OCR the lines they are on. The readable letters of a word anchor the match, so
+   only the gap is taken from OCR: e?orts + "efforts" -> "ff".
+3. Let all occurrences of the same glyph in the same font vote.
+4. Add the winner to the font's ToUnicode map. All later extraction (text,
+   tables, words hyphenated across lines) then sees the right letters.
+
+Readable text is never changed, and a glyph without a clear answer stays as it is.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import NamedTuple
+
+import pymupdf
+
+from .ocr import read_text
+
+BAD_UNICODE = "\N{REPLACEMENT CHARACTER}"
+OCR_DPI = 300
+ENOUGH_VOTES = 7
+MIN_VOTE_SHARE = 2 / 3
+# A single glyph that stands for several letters is always a typographic ligature.
+LIGATURES = {
+    *("ff", "fi", "fl", "ffi", "ffl", "ft", "fft", "fb", "ffb", "fh", "ffh"),
+    *("fj", "ffj", "fk", "ffk", "tt", "ti", "tti", "tf", "ttf", "ct", "st"),
+    *("ch", "ck", "Th", "Qu"),
+}
+BASE_FLAGS = pymupdf.TEXT_PRESERVE_LIGATURES | pymupdf.TEXT_PRESERVE_WHITESPACE
+# With this flag, MuPDF returns the raw character code of an unmapped glyph.
+CODE_FLAGS = BASE_FLAGS | pymupdf.TEXT_CID_FOR_UNKNOWN_UNICODE
+
+# PyMuPDF raises either, depending on the call.
+MALFORMED = (RuntimeError, pymupdf.mupdf.FzErrorBase)
+
+Origin = tuple[float, float]
+
+
+class GlyphKey(NamedTuple):
+    font: str
+    code: int
+
+
+@dataclass
+class Glyph:
+    char: str
+    key: GlyphKey | None  # set only if the glyph is unreadable
+
+
+@dataclass
+class Repair:
+    document: pymupdf.Document
+    glyphs: dict[GlyphKey, str]
+
+
+def is_private_use(char: str) -> bool:
+    return "\ue000" <= char <= "\uf8ff"
+
+
+def is_unreadable(char: str) -> bool:
+    return char == BAD_UNICODE or is_private_use(char)
+
+
+def page_lines(page: pymupdf.Page, flags: int):
+    """Yield (box, [(char, font, origin, width), ...]) for each line of text."""
+    for block in page.get_text("rawdict", flags=flags)["blocks"]:
+        for line in block.get("lines", []):
+            yield (
+                pymupdf.Rect(line["bbox"]),
+                [
+                    (
+                        char["c"],
+                        font_id(span["font"]),
+                        (round(char["origin"][0], 2), round(char["origin"][1], 2)),
+                        char["bbox"][2] - char["bbox"][0],
+                    )
+                    for span in line["spans"]
+                    for char in span["chars"]
+                ],
+            )
+
+
+def page_characters(page: pymupdf.Page) -> dict[Origin, str]:
+    """The character at each position, as normal extraction sees it.
+
+    MuPDF places the later letters of a ligature at the position of the glyph that
+    follows, and lists them before it. So the last character is the actual glyph.
+    """
+    return {
+        origin: char
+        for _box, line in page_lines(page, BASE_FLAGS)
+        for char, _font, origin, _width in line
+    }
+
+
+# --- ToUnicode maps ---------------------------------------------------------------
+
+
+def decode_utf16(hex_text: str) -> str:
+    return bytes.fromhex(hex_text).decode("utf-16-be", errors="replace")
+
+
+def parse_to_unicode(stream: bytes) -> dict[int, str]:
+    text = stream.decode("latin-1")
+    mapping: dict[int, str] = {}
+    for section in re.findall(r"beginbfchar(.*?)endbfchar", text, re.DOTALL):
+        for code, target in re.findall(
+            r"<([0-9A-Fa-f]+)>\s*<((?:[0-9A-Fa-f]{4})+)>", section
+        ):
+            mapping[int(code, 16)] = decode_utf16(target)
+    for section in re.findall(r"beginbfrange(.*?)endbfrange", text, re.DOTALL):
+        for low, high, target, targets in re.findall(
+            r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*"
+            r"(?:<((?:[0-9A-Fa-f]{4})+)>|\[(.*?)\])",
+            section,
+            re.DOTALL,
+        ):
+            codes = range(int(low, 16), min(int(high, 16), 0xFFFF) + 1)
+            if target:
+                first = decode_utf16(target)
+                for offset, code in enumerate(codes):
+                    last = ord(first[-1]) + offset
+                    if last <= 0x10FFFF:
+                        mapping[code] = first[:-1] + chr(last)
+            else:
+                items = re.findall(r"<((?:[0-9A-Fa-f]{4})+)>", targets)
+                mapping.update(zip(codes, map(decode_utf16, items)))
+    return mapping
+
+
+@dataclass
+class Font:
+    xref: int
+    code_digits: int  # hex digits of one character code
+    stream: bytes | None
+    mapping: dict[int, str]
+
+
+def font_id(name: str) -> str:
+    """Font resources and extracted text can spell the same name differently."""
+    return re.sub(r"[^a-z0-9+]", "", name.lower())
+
+
+def load_fonts(document: pymupdf.Document) -> dict[str, list[Font]]:
+    """All fonts whose character codes we can address, by name."""
+    fonts: dict[str, list[Font]] = defaultdict(list)
+    seen: set[int] = set()
+    for page in document:
+        for xref, _ext, kind, name, _ref, encoding, *_ in page.get_fonts(full=True):
+            if xref in seen or kind == "Type3":
+                continue
+            seen.add(xref)
+            composite = kind == "Type0"
+            if composite and not encoding.startswith("Identity"):
+                continue  # codes and glyph numbers differ
+            key_type, value = document.xref_get_key(xref, "ToUnicode")
+            stream = (
+                document.xref_stream(int(value.split()[0]))
+                if key_type == "xref"
+                else None
+            )
+            fonts[font_id(name)].append(
+                Font(
+                    xref,
+                    4 if composite else 2,
+                    stream,
+                    parse_to_unicode(stream) if stream else {},
+                )
+            )
+    return fonts
+
+
+def find_fonts(fonts: dict[str, list[Font]], name: str) -> list[Font]:
+    if name in fonts:
+        return fonts[name]
+    # One of the names may carry a style suffix, such as "Regular".
+    return [
+        font
+        for other, same_named in fonts.items()
+        if other.startswith(name) or name.startswith(other)
+        for font in same_named
+    ]
+
+
+def add_mappings(
+    document: pymupdf.Document, font: Font, repairs: dict[int, str]
+) -> None:
+    digits = font.code_digits
+    targets = {
+        code: text.encode("utf-16-be").hex().upper().encode()
+        for code, text in repairs.items()
+    }
+    entries = b"\n".join(
+        f"<{code:0{digits}X}> <".encode() + target + b">"
+        for code, target in targets.items()
+    )
+    section = f"{len(targets)} beginbfchar\n".encode() + entries + b"\nendbfchar\n"
+    if font.stream and b"endcmap" in font.stream:
+        # Correct existing entries, then append all: a code may have had no entry.
+        def correct_entry(match: re.Match[bytes]) -> bytes:
+            target = targets.get(int(match[2], 16))
+            return match[0] if target is None else match[1] + target + b">"
+
+        stream = re.sub(
+            rb"beginbfchar.*?endbfchar",
+            lambda bfchar: re.sub(
+                rb"(<([0-9A-Fa-f]+)>\s*<)[0-9A-Fa-f]+>", correct_entry, bfchar[0]
+            ),
+            font.stream,
+            flags=re.DOTALL,
+        )
+        head, tail = stream.rsplit(b"endcmap", 1)
+        stream = head + b"\n" + section + b"endcmap" + tail
+    else:
+        stream = (
+            b"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+            b"/CMapName /Repaired def\n/CMapType 2 def\n1 begincodespacerange\n"
+            + f"<{'0' * digits}> <{'F' * digits}>\n".encode()
+            + b"endcodespacerange\n"
+            + section
+            + b"endcmap\nend\nend"
+        )
+    # Always a new stream: fonts may share one ToUnicode map.
+    xref = document.get_new_xref()
+    document.update_object(xref, "<<>>")
+    document.update_stream(xref, stream)
+    document.xref_set_key(font.xref, "ToUnicode", f"{xref} 0 R")
+
+
+# --- Finding and reading unreadable glyphs ----------------------------------------
+
+
+def private_use_code(fonts: list[Font], char: str) -> int | None:
+    codes = {
+        code
+        for font in fonts
+        for code, text in font.mapping.items()
+        if text.startswith(char)
+    }
+    return codes.pop() if len(codes) == 1 else None
+
+
+def line_words(
+    line: list[tuple[str, str, Origin, float]],
+    normal: dict[Origin, str],
+    fonts: dict[str, list[Font]],
+) -> list[list[Glyph]]:
+    """Split a line into words, with unreadable glyphs identified by font and code."""
+    words: list[list[Glyph]] = [[]]
+    after_unreadable = False
+    for index, (char, font, origin, width) in enumerate(line):
+        shares_position = index + 1 < len(line) and line[index + 1][2] == origin
+        if after_unreadable and (shares_position or width == 0):
+            continue  # the rest of a glyph that is mapped to several characters
+        key = None
+        if normal.get(origin) == BAD_UNICODE:
+            # An unmappable code comes back as U+FFFD here as well.
+            key = GlyphKey(font, ord(char) if char != BAD_UNICODE else -1)
+        elif is_private_use(char):
+            code = private_use_code(find_fonts(fonts, font), char)
+            key = GlyphKey(font, -1 if code is None else code)
+        after_unreadable = key is not None
+        if key is None and char.isspace():
+            words.append([])
+        else:
+            words[-1].append(Glyph(char, key))
+    return [word for word in words if any(glyph.key for glyph in word)]
+
+
+def render_upright(page: pymupdf.Page, clip: pymupdf.Rect) -> pymupdf.Pixmap:
+    """Render an area in the coordinates of extracted text, which ignore rotation."""
+    rotation = page.rotation
+    page.set_rotation(0)
+    try:
+        return page.get_pixmap(clip=clip, dpi=OCR_DPI, alpha=False)
+    finally:
+        page.set_rotation(rotation)
+
+
+def word_pattern(word: list[Glyph]) -> tuple[re.Pattern[str], list[GlyphKey]] | None:
+    """A pattern that finds the word in OCR text and captures its gaps."""
+
+    def is_edge(glyph: Glyph) -> bool:
+        return glyph.key is None and not glyph.char.isalnum()
+
+    while word and is_edge(word[0]):
+        word = word[1:]
+    while word and is_edge(word[-1]):
+        word = word[:-1]
+    if sum(glyph.key is None and glyph.char.isalnum() for glyph in word) < 2:
+        return None  # too little context, for example a bullet
+    if any(a.key and b.key for a, b in zip(word, word[1:])):
+        return None  # unclear where one gap ends and the next begins
+    pattern = "".join(
+        r"(\S{1,3}?)" if glyph.key else re.escape(glyph.char) for glyph in word
+    )
+    keys = [glyph.key for glyph in word if glyph.key]
+    return re.compile(rf"(?<!\w){pattern}(?!\w)"), keys
+
+
+def learn_glyphs(
+    document: pymupdf.Document,
+    fonts: dict[str, list[Font]],
+) -> dict[GlyphKey, str]:
+    votes: dict[GlyphKey, Counter[str]] = defaultdict(Counter)
+    readable: dict[str, set[str]] = defaultdict(set)
+    for page in document:
+        normal = page_characters(page)
+        if not any(map(is_unreadable, normal.values())):
+            continue
+        for box, line in page_lines(page, CODE_FLAGS):
+            for char, font, origin, _width in line:
+                if not is_unreadable(normal.get(origin, BAD_UNICODE)):
+                    readable[font].add(char)
+            patterns = [
+                found
+                for word in line_words(line, normal, fonts)
+                if (found := word_pattern(word))
+                and any(
+                    key.code >= 0 and votes[key].total() < ENOUGH_VOTES
+                    for key in found[1]
+                )
+            ]
+            if not patterns:
+                continue
+            # Margins keep edge letters intact without reaching the next line.
+            clip = box + (-4, -1, 4, 1)
+            text = expand_ligatures(read_text(render_upright(page, clip)))
+            for pattern, keys in patterns:
+                answers = {match.groups() for match in pattern.finditer(text)}
+                if len(answers) == 1:
+                    for key, answer in zip(keys, answers.pop()):
+                        votes[key][answer] += 1
+
+    return {
+        key: answer
+        for key, counter in votes.items()
+        if (answer := elect(counter, readable[key.font])) is not None
+    }
+
+
+def elect(votes: Counter[str], readable: set[str]) -> str | None:
+    """The clear majority answer, if it is plausible for this font."""
+    if not votes:
+        return None
+    answer, count = votes.most_common(1)[0]
+    if count / votes.total() < MIN_VOTE_SHARE:
+        return None
+    if len(answer) > 1:
+        return answer if answer in LIGATURES else None
+    # A font has one glyph per letter. If it already has a readable "a", then an
+    # unreadable "a" is more likely an "ä" that OCR misread.
+    return None if answer in readable else answer
+
+
+def expand_ligatures(text: str) -> str:
+    """Turn single-character ligatures such as U+FB01 into plain letters."""
+    return re.sub(
+        "[\ufb00-\ufb06]", lambda match: unicodedata.normalize("NFKC", match[0]), text
+    )
+
+
+def reopen(document: pymupdf.Document) -> pymupdf.Document:
+    """An independent in-memory copy, even if some objects in the file are malformed."""
+    try:
+        return pymupdf.open("pdf", document.tobytes())
+    except MALFORMED:
+        # MuPDF can read such files but not save them. Reading ignores the malformed
+        # objects, so the copy can do without them.
+        data = document.stream or Path(document.name).read_bytes()
+    with pymupdf.open("pdf", data) as source:
+        for xref in range(1, source.xref_length()):
+            try:
+                source.xref_object(xref)
+            except MALFORMED:
+                source.update_object(xref, "null")
+        return pymupdf.open("pdf", source.tobytes())
+
+
+def count_unreadable(pages: list[dict[Origin, str]]) -> int:
+    return sum(is_unreadable(char) for page in pages for char in page.values())
+
+
+# --- Entry point ------------------------------------------------------------------
+
+
+def repair_glyphs(document: pymupdf.Document) -> Repair:
+    """Return a repaired copy of the document, or the document itself if unchanged."""
+    unchanged = Repair(document, {})
+    before = [page_characters(page) for page in document]
+    if not count_unreadable(before):
+        return unchanged
+
+    # Distinguish between the subsets of a font, which may use different codes.
+    prefixes_were_on = pymupdf.TOOLS.set_subset_fontnames()
+    pymupdf.TOOLS.set_subset_fontnames(True)
+    try:
+        fonts = load_fonts(document)
+        glyphs = learn_glyphs(document, fonts)
+    finally:
+        pymupdf.TOOLS.set_subset_fontnames(prefixes_were_on)
+
+    if not glyphs:
+        return unchanged
+
+    try:
+        copy = reopen(document)
+    except MALFORMED:
+        return unchanged  # too damaged to copy, but still readable as it is
+
+    repairs: dict[int, dict[int, str]] = defaultdict(dict)
+    for key, text in glyphs.items():
+        for font in find_fonts(fonts, key.font):
+            # Same-named fonts can differ. Leave codes alone that already work.
+            if is_unreadable(font.mapping.get(key.code, "")[:1] or BAD_UNICODE):
+                repairs[font.xref][key.code] = text
+    for font in (font for same_named in fonts.values() for font in same_named):
+        if font.xref in repairs:
+            add_mappings(copy, font, repairs[font.xref])
+
+    # MuPDF caches fonts, so the new maps only count after reopening.
+    repaired = reopen(copy)
+    after = [page_characters(page) for page in repaired]
+    for old, new in zip(before, after):
+        if any(
+            new.get(origin) != char
+            for origin, char in old.items()
+            if not is_unreadable(char) and not char.isspace()
+        ):
+            return unchanged  # the repair would damage readable text
+    if count_unreadable(after) == count_unreadable(before):
+        return unchanged  # the fonts could not be matched or patched
+    return Repair(repaired, glyphs)
