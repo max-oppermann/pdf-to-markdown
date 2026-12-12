@@ -1,10 +1,9 @@
-"""Convert one local PDF into compact Markdown and move it to Obsidian."""
+"""Convert one local PDF into compact Markdown."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import shutil
 import sys
@@ -20,12 +19,6 @@ from . import ocr
 from .glyph_repair import BAD_UNICODE, BASE_FLAGS, expand_ligatures, repair_glyphs
 
 
-DEFAULT_VAULT = Path(
-    os.environ.get(
-        "PDF_TO_MARKDOWN_VAULT",
-        "~/Obsidian Vault/04 raw sources",
-    )
-)
 MAX_UNREADABLE_SHARE = 0.1
 OMITTED_PICTURE_PATTERN = re.compile(
     r"^\*\*==> picture \[[^\n]*\] intentionally omitted <==\*\*\s*$",
@@ -40,8 +33,8 @@ class ConversionError(Exception):
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Convert the single PDF in a folder into compact Markdown, then move "
-            "the note into an Obsidian vault."
+            "Convert the single PDF in a folder into compact Markdown, saved next "
+            "to the PDF unless --vault names another folder."
         )
     )
     parser.add_argument(
@@ -55,10 +48,9 @@ def build_parser() -> argparse.ArgumentParser:
         "-v",
         "--vault",
         type=Path,
-        default=DEFAULT_VAULT,
         help=(
-            "Destination folder for Markdown notes. Defaults to "
-            f"{DEFAULT_VAULT}; this can also be set with PDF_TO_MARKDOWN_VAULT."
+            "Existing folder to put the Markdown file in. Defaults to the folder "
+            "that contains the PDF."
         ),
     )
     parser.add_argument(
@@ -109,15 +101,15 @@ def discover_single_pdf(directory: Path) -> Path:
     return pdfs[0]
 
 
-def next_available_note_path(vault: Path, note_name: str, overwrite: bool) -> Path:
-    destination = vault / note_name
+def next_available_note_path(folder: Path, note_name: str, overwrite: bool) -> Path:
+    destination = folder / note_name
     if overwrite or not destination.exists():
         return destination
 
     stem = destination.stem
     suffix = destination.suffix
     for index in range(2, 1000):
-        candidate = vault / f"{stem} {index}{suffix}"
+        candidate = folder / f"{stem} {index}{suffix}"
         if not candidate.exists():
             return candidate
 
@@ -247,13 +239,13 @@ def run(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     source_dir = args.directory.expanduser().resolve()
-    vault = args.vault.expanduser().resolve()
-    if not vault.exists() or not vault.is_dir():
-        raise ConversionError(f"Obsidian vault folder does not exist: {vault}")
+    target_dir = args.vault.expanduser().resolve() if args.vault else source_dir
+    if not target_dir.is_dir():
+        raise ConversionError(f"Destination folder does not exist: {target_dir}")
 
     pdf_path = discover_single_pdf(source_dir)
     note_name = f"{pdf_path.stem}.md"
-    destination = next_available_note_path(vault, note_name, args.overwrite)
+    destination = next_available_note_path(target_dir, note_name, args.overwrite)
 
     markdown = convert_pdf_to_markdown(
         pdf_path,

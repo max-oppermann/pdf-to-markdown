@@ -1,7 +1,6 @@
 # PDF to Markdown
 
-Convert the single PDF in a folder into compact Markdown, then move the result
-into an Obsidian vault or any other notes folder.
+Convert the single PDF in a folder into compact Markdown, saved right next to it.
 
 This is a small command-line tool for turning scientific papers, research
 reports, and think-tank PDFs into Markdown that is easier to read, search, and
@@ -15,7 +14,7 @@ paste into LLM context windows.
 - Repairs characters that the PDF's fonts fail to identify, such as `e�forts`,
   `speci��c` or `Stra�e`.
 - Reads scanned pages with RapidOCR, which runs locally.
-- Moves the finished `.md` file into your target notes folder.
+- Saves the `.md` file next to the PDF, or in a folder of your choice.
 
 ## Requirements
 
@@ -35,23 +34,17 @@ uv sync
 Move one PDF into this project folder, then run:
 
 ```bash
-uv run pdf-to-markdown --vault "/path/to/your/Obsidian Vault"
-```
-
-You can also set a default destination folder:
-
-```bash
-export PDF_TO_MARKDOWN_VAULT="/path/to/your/Obsidian Vault"
 uv run pdf-to-markdown
 ```
 
-If neither `--vault` nor `PDF_TO_MARKDOWN_VAULT` is set, the tool defaults to
-`~/Obsidian Vault/04 raw sources`, which matches my personal Obsidian folder
-structure.
+The Markdown file appears next to the PDF, with the same name. If a file with that
+name already exists, the new one gets a numbered suffix, such as `Paper 2.md`.
 
-The command writes a Markdown version of the PDF and moves it into the target
-folder. If a note with the same name already exists, the new note gets a
-numbered suffix, such as `Paper 2.md`.
+To put the file somewhere else, such as an Obsidian vault, name an existing folder:
+
+```bash
+uv run pdf-to-markdown --vault "/path/to/your/Obsidian Vault"
+```
 
 ## Options
 
@@ -66,7 +59,7 @@ uv run pdf-to-markdown --vault "/path/to/other/folder"
 - `--keep-page-headers` keeps detected page headers and footers.
 - `--force-ocr` runs OCR on every page and replaces text from earlier OCR. Use it
   for scans that came with a poor text layer. Native text is kept.
-- `--vault` sends the Markdown file to a specific destination folder.
+- `--vault` puts the Markdown file in another existing folder instead.
 
 ## PDF Extraction Notes
 
