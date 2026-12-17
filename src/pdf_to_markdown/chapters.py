@@ -26,7 +26,7 @@ class OutlineEntry:
 @dataclass
 class Chapter:
     label: str  # "Kapitel" or "Chapter"
-    number: int
+    number: int | None  # None for an unnumbered part, such as an introduction
     name: str
     level: int
     first_page: int
@@ -35,18 +35,45 @@ class Chapter:
 
     @property
     def heading(self) -> str:
+        if self.number is None:
+            return self.name
         return f"{self.label} {self.number} {self.name}".strip()
 
 
-def find_chapters(toc: list[list], page_count: int) -> list[Chapter]:
-    """Find the numbered chapters in an outline from Document.get_toc()."""
+def find_chapters(
+    toc: list[list], page_count: int, include: tuple[str, ...] = ()
+) -> list[Chapter]:
+    """Find the numbered chapters in an outline from Document.get_toc().
+
+    Entries whose title starts with one of the include titles are added as
+    unnumbered chapters, if they are not part of a chapter themselves.
+    """
     outline = [OutlineEntry(level, " ".join(t.split()), page) for level, t, page in toc]
     matches = [(i, NAMED_CHAPTER.fullmatch(e.title)) for i, e in enumerate(outline)]
     if not any(match for _, match in matches):
-        matches = [
-            (i, NUMBERED_CHAPTER.fullmatch(e.title) if e.level == 1 else None)
-            for i, e in enumerate(outline)
+        # Chapters may sit inside parts. Deeper numbered entries are sections.
+        numbered = [
+            (i, NUMBERED_CHAPTER.fullmatch(e.title)) for i, e in enumerate(outline)
         ]
+        levels = [outline[i].level for i, match in numbered if match] or [0]
+        matches = [
+            (i, match if match and outline[i].level == min(levels) else None)
+            for i, match in numbered
+        ]
+    chapter_level = max((outline[i].level for i, match in matches if match), default=1)
+    wanted = tuple(title.casefold() for title in include)
+    matches = [
+        (i, match)
+        if match or not wanted
+        else (
+            i,
+            ("", "", "", outline[i].title)
+            if outline[i].level <= chapter_level
+            and outline[i].title.casefold().startswith(wanted)
+            else None,
+        )
+        for i, match in matches
+    ]
 
     chapters = []
     for index, match in matches:
@@ -55,14 +82,18 @@ def find_chapters(toc: list[list], page_count: int) -> list[Chapter]:
         start = outline[index]
         # The chapter ends where the next entry of its rank, or higher, begins.
         end = next(
-            (i for i in range(index + 1, len(outline)) if outline[i].level <= start.level),
+            (
+                i
+                for i in range(index + 1, len(outline))
+                if outline[i].level <= start.level
+            ),
             len(outline),
         )
         next_page = outline[end].page if end < len(outline) else page_count + 1
         chapters.append(
             Chapter(
                 label=match[1] or "Chapter",
-                number=int(match[2]),
+                number=int(match[2]) if match[2] else None,
                 name=match[3],
                 level=start.level,
                 first_page=start.page,
@@ -114,7 +145,10 @@ def restore_heading(blocks: list[str], start: int, title: str, marks: str) -> in
             return index + 1
         if fused := split_fused_heading(block, title):
             heading, text = fused
-            blocks[index : index + 1] = [f"{marks} **{heading}**", *([text] if text else [])]
+            blocks[index : index + 1] = [
+                f"{marks} **{heading}**",
+                *([text] if text else []),
+            ]
             # The same heading can also occur on its own, without its number.
             previous = blocks[index - 1] if index else ""
             if is_heading(previous) and target.endswith(plain(previous)):
@@ -132,6 +166,29 @@ def restore_heading(blocks: list[str], start: int, title: str, marks: str) -> in
     return start
 
 
+def is_prose(block: str) -> bool:
+    """A paragraph of sentences, unlike a list of section titles."""
+    text = FOOTNOTE_MARK.sub("", block).strip()
+    return len(text.split()) >= 25 and bool(re.search(r"[.?!:;…][\"”’)\]]*$", text))
+
+
+def drop_chapter_contents(blocks: list[str]) -> None:
+    """Remove a list of the chapter's sections printed at its start.
+
+    It runs from a "Contents" heading to the next bold heading or paragraph of
+    prose. Without either on the page, nothing is removed.
+    """
+    for start, block in enumerate(blocks[:3]):
+        if is_heading(block) and plain(block) == "contents":
+            break
+    else:
+        return
+    for end in range(start + 1, len(blocks)):
+        if re.match(r"#+ \*\*", blocks[end]) or is_prose(blocks[end]):
+            del blocks[start:end]
+            return
+
+
 def chapter_markdown(chapter: Chapter, pages: list[str]) -> str:
     """Join the pages of a chapter, with headings nested as in the outline."""
     result: list[str] = []
@@ -139,9 +196,15 @@ def chapter_markdown(chapter: Chapter, pages: list[str]) -> str:
         blocks = [b.strip() for b in pages[number - 1].split("\n\n") if b.strip()]
         if number == chapter.first_page:
             # Layout analysis can miss the title, so it always comes from the outline.
-            title = plain(chapter.heading)
-            while blocks and is_heading(blocks[0]) and plain(blocks[0]) in title:
+            # The printed title may have the chapter number in the middle of it.
+            title = re.sub(r"\d", "", plain(chapter.heading))
+            while (
+                blocks
+                and is_heading(blocks[0])
+                and re.sub(r"\d", "", plain(blocks[0])) in title
+            ):
                 del blocks[0]
+            drop_chapter_contents(blocks)
             # A byline in italics is sometimes mistaken for a heading.
             if blocks and re.fullmatch(r"#+ _[^_]+_", blocks[0]):
                 blocks[0] = blocks[0].lstrip("# ")

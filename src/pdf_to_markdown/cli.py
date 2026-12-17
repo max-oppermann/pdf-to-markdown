@@ -8,6 +8,7 @@ import re
 import shutil
 import sys
 import tempfile
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -18,7 +19,6 @@ from pymupdf4llm.ocr import OCRMode
 from . import ocr
 from .chapters import Chapter, chapter_markdown, find_chapters
 from .glyph_repair import BAD_UNICODE, BASE_FLAGS, expand_ligatures, repair_glyphs
-
 
 MAX_UNREADABLE_SHARE = 0.1
 OMITTED_PICTURE_PATTERN = re.compile(
@@ -88,6 +88,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Author for the chapter files. Defaults to the PDF's metadata.",
     )
     parser.add_argument(
+        "--include",
+        action="append",
+        default=[],
+        metavar="TITLE",
+        help=(
+            "With --split-chapters, also write an unnumbered part of the book whose "
+            "bookmark starts with TITLE, such as Introduction. Can be repeated."
+        ),
+    )
+    parser.add_argument(
         "--title",
         help="Book title for the chapter files. Defaults to the PDF's metadata.",
     )
@@ -134,8 +144,24 @@ def next_available_note_path(folder: Path, note_name: str, overwrite: bool) -> P
     raise ConversionError(f"Could not find an unused note name for {note_name}")
 
 
+def strip_bullet_glyphs(markdown: str) -> str:
+    """Remove a bullet symbol that was extracted as a letter, as in "- r Text".
+
+    A font without a Unicode map for its bullet can make the bullet come out as a
+    letter. When list items keep starting with the same lone letter, it is not text.
+    """
+    letters = re.findall(r"^\s*- ([a-z]) (?=\S)", markdown, re.MULTILINE)
+    if not letters:
+        return markdown
+    letter, count = Counter(letters).most_common(1)[0]
+    if count < 3 or count < 0.8 * len(letters):
+        return markdown
+    return re.sub(rf"^(\s*- ){letter} (?=\S)", r"\1", markdown, flags=re.MULTILINE)
+
+
 def compact_markdown(markdown: str) -> str:
     markdown = OMITTED_PICTURE_PATTERN.sub("", markdown)
+    markdown = strip_bullet_glyphs(markdown)
     lines = markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     compacted: list[str] = []
     blank_count = 0
@@ -270,10 +296,12 @@ def safe_file_name(name: str) -> str:
     return " ".join(name.split())[:200].rstrip(" .")
 
 
-def read_book_details(pdf_path: Path) -> tuple[list[Chapter], str, str]:
+def read_book_details(
+    pdf_path: Path, include: tuple[str, ...] = ()
+) -> tuple[list[Chapter], str, str]:
     """The chapters, author and title that the PDF itself declares."""
     with pymupdf.open(pdf_path) as document:
-        chapters = find_chapters(document.get_toc(), document.page_count)
+        chapters = find_chapters(document.get_toc(), document.page_count, include)
         metadata = document.metadata or {}
     return chapters, metadata.get("author") or "", metadata.get("title") or ""
 
@@ -309,7 +337,16 @@ def convert_with_options(pdf_path: Path, args: argparse.Namespace) -> list[str]:
 
 
 def write_chapters(pdf_path: Path, target_dir: Path, args: argparse.Namespace) -> int:
-    chapters, author, title = read_book_details(pdf_path)
+    chapters, author, title = read_book_details(pdf_path, tuple(args.include))
+    for wanted in args.include:
+        if not any(
+            chapter.number is None
+            and chapter.name.casefold().startswith(wanted.casefold())
+            for chapter in chapters
+        ):
+            raise ConversionError(
+                f"No bookmark outside the chapters starts with {wanted!r}."
+            )
     author = args.author or author
     title = args.title or title
     if not chapters:
@@ -323,15 +360,17 @@ def write_chapters(pdf_path: Path, target_dir: Path, args: argparse.Namespace) -
         )
 
     folder = target_dir / pdf_path.stem
-    digits = max(2, len(str(max(chapter.number for chapter in chapters))))
-    names = [
-        safe_file_name(
-            f"{author} - {title} - {chapter.label} {chapter.number:0{digits}} - "
-            f"{chapter.name}"
-        )
-        + ".md"
-        for chapter in chapters
-    ]
+    numbers = [chapter.number for chapter in chapters if chapter.number is not None]
+    digits = max(2, len(str(max(numbers, default=0))))
+
+    def file_name(chapter: Chapter) -> str:
+        # Unnumbered parts sort first, before chapter 1.
+        if chapter.number is None:
+            return f"{author} - {title} - {'0' * digits} - {chapter.name}"
+        number = f"{chapter.number:0{digits}}"
+        return f"{author} - {title} - {chapter.label} {number} - {chapter.name}"
+
+    names = [safe_file_name(file_name(chapter)) + ".md" for chapter in chapters]
     existing = [name for name in names if (folder / name).exists()]
     if existing and not args.overwrite:
         raise ConversionError(
@@ -344,12 +383,10 @@ def write_chapters(pdf_path: Path, target_dir: Path, args: argparse.Namespace) -
     markdowns = [chapter_markdown(chapter, pages) for chapter in chapters]
     warn_about_unreadable("".join(markdowns))
     for chapter, name, markdown in zip(chapters, names, markdowns):
-        details = {
-            "author": author,
-            "book_title": title,
-            "chapter": chapter.number,
-            "chapter_title": chapter.name,
-        }
+        details: dict[str, str | int] = {"author": author, "book_title": title}
+        if chapter.number is not None:
+            details["chapter"] = chapter.number
+        details["chapter_title"] = chapter.name
         note = add_frontmatter(compact_markdown(markdown), pdf_path, details)
         write_then_move(note, folder, folder / name)
 

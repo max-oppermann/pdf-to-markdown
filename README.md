@@ -12,9 +12,10 @@ paste into LLM context windows.
 - Converts it to Markdown with PyMuPDF's layout analysis (`pymupdf4llm`).
 - Omits images and repeated page headers/footers by default to reduce noise.
 - Repairs characters that the PDF's fonts fail to identify, such as `e�forts`,
-  `speci��c` or `Stra�e`.
+  `speci��c` or `Stra�e`, or identify wrongly, such as `signi!cant`.
 - Reads scanned pages with RapidOCR, which runs locally.
 - Saves the `.md` file next to the PDF, or in a folder of your choice.
+- Can split a book into one file per chapter.
 
 ## Requirements
 
@@ -53,11 +54,24 @@ uv run pdf-to-markdown --split-chapters --author "Raap, C." --title "Wehrrecht"
 ```
 
 This writes files such as `Raap, C. - Wehrrecht - Kapitel 01 - Amtshaftung.md` into a
-folder named after the PDF. The chapters come from the PDF's bookmarks, which must
-name them like `Kapitel 1 ...`, `Chapter 1 ...` or `1. ...`, and each chapter must
-start on a new page. Everything that is not a numbered chapter is left out: cover,
-preface, table of contents, index. Without `--author` and `--title`, the PDF's own
+folder named after the PDF. With `--vault`, that folder is created inside the folder
+you name.
+
+The chapters come from the PDF's bookmarks, which must name them like
+`Kapitel 1 ...`, `Chapter 1 ...` or `1 ...`, also when they sit inside parts. Each
+chapter must start on a new page. Everything that is not a numbered chapter is left
+out: cover, preface, table of contents, part title pages, index. A list of sections
+printed at the start of a chapter is left out as well. Chapter titles and the nesting
+of headings follow the bookmarks. Without `--author` and `--title`, the PDF's own
 metadata is used.
+
+Unnumbered parts that you want too, such as an introduction or a glossary, can be
+added by the start of their bookmark title. Their files get `00` instead of a chapter
+number, so they sort first:
+
+```bash
+uv run pdf-to-markdown --split-chapters --include "Introduction" --include "Glossary"
+```
 
 ## Options
 
@@ -73,8 +87,10 @@ uv run pdf-to-markdown --split-chapters
 - `--keep-page-headers` keeps detected page headers and footers.
 - `--force-ocr` runs OCR on every page and replaces text from earlier OCR. Use it
   for scans that came with a poor text layer. Native text is kept.
-- `--vault` puts the Markdown file in another existing folder instead.
+- `--vault` puts the Markdown file, or the chapter folder, in another existing
+  folder instead.
 - `--split-chapters` writes one file per chapter, as described above.
+- `--include` adds an unnumbered part to `--split-chapters`, as described above.
 
 ## PDF Extraction Notes
 
@@ -88,6 +104,14 @@ each word as anchors (`e?orts` + "efforts" = `ff`), lets all occurrences of the
 character vote, and corrects the font's character map in memory. Readable text is
 never replaced by OCR text. Characters without a clear answer stay marked as `�`,
 and the command reports how many are left.
+
+Other PDFs name their glyphs correctly (`f_i`) but map them to the wrong text, so a
+ligature comes out as punctuation: `signi!cant`, `di#cult`, `$ag`. Where a font's
+map gives a glyph back its own code, the converter uses the glyph's name instead.
+
+Two smaller repairs: a bullet symbol that comes out as a letter, as in `- r Text`,
+is removed, and a footnote that is the only one on its page is kept rather than
+dropped as a page footer.
 
 PDF extraction is not perfect. Complex tables, mathematical notation, footnotes,
 multi-column layouts, and malformed embedded fonts may still need manual cleanup.
