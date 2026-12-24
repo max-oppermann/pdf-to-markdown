@@ -429,23 +429,41 @@ def differences(document: pymupdf.Document, xref: int) -> dict[int, str]:
     return names
 
 
+def standard_encoding_repairs(document: pymupdf.Document, font: Font) -> dict[int, str]:
+    """Codes that the map calls unknown or a soft hyphen, against the encoding.
+
+    WinAnsiEncoding says which character each code draws, so the map must not turn
+    a period into U+FFFD or a visible hyphen into an invisible one.
+    """
+    if document.xref_get_key(font.xref, "Encoding") != ("name", "/WinAnsiEncoding"):
+        return {}
+    repairs = {}
+    for code, text in font.mapping.items():
+        if 0x20 < code < 0x7F and text in (BAD_UNICODE, "\N{SOFT HYPHEN}"):
+            repairs[code] = chr(code)
+    return repairs
+
+
 def contradicted_maps(
     document: pymupdf.Document, fonts: dict[str, list[Font]]
-) -> dict[GlyphKey, str]:
-    """Codes whose ToUnicode entry is the code itself, while the glyph is named.
+) -> dict[int, dict[int, str]]:
+    """Codes whose ToUnicode entry is wrong according to the font's encoding.
 
     Some PDF producers reuse one ToUnicode map for a font's extra subset, so the
-    ligature "f_i" at code 33 comes out as "!". The glyph name is right.
+    ligature "f_i" at code 33 comes out as "!". The glyph name is right. Returns the
+    right text for each code, by the xref of the font.
     """
     found = {}
-    for name, same_named in fonts.items():
-        for font in same_named:
-            if font.code_digits != 2:
-                continue
-            for code, glyph in differences(document, font.xref).items():
-                text = glyph_name_text(glyph)
-                if text and text != chr(code) and font.mapping.get(code) == chr(code):
-                    found[GlyphKey(name, code)] = text
+    for font in (font for same_named in fonts.values() for font in same_named):
+        if font.code_digits != 2:
+            continue
+        repairs = standard_encoding_repairs(document, font)
+        for code, glyph in differences(document, font.xref).items():
+            text = glyph_name_text(glyph)
+            if text and text != chr(code) and font.mapping.get(code) == chr(code):
+                repairs[code] = text
+        if repairs:
+            found[font.xref] = repairs
     return found
 
 
@@ -458,25 +476,20 @@ def correct_contradicted_maps(
         fonts = load_fonts(document)
     finally:
         pymupdf.TOOLS.set_subset_fontnames(prefixes_were_on)
-    glyphs = contradicted_maps(document, fonts)
-    if not glyphs:
+    repairs = contradicted_maps(document, fonts)
+    if not repairs:
         return document, {}
     try:
         copy = reopen(document)
     except MALFORMED:
         return document, {}
+    glyphs = {}
     for name, same_named in fonts.items():
         for font in same_named:
-            repairs = {
-                key.code: text
-                for key, text in glyphs.items()
-                if key.font == name
-                and font.code_digits == 2
-                and font.mapping.get(key.code) == chr(key.code)
-                and differences(document, font.xref).get(key.code)
-            }
-            if repairs:
-                add_mappings(copy, font, repairs)
+            if font.xref in repairs:
+                add_mappings(copy, font, repairs[font.xref])
+                for code, text in repairs[font.xref].items():
+                    glyphs[GlyphKey(name, code)] = text
     # MuPDF caches fonts, so the new maps only count after reopening.
     return reopen(copy), glyphs
 

@@ -9,5 +9,6 @@ dist/
 /*.md
 # Chapter folders from --split-chapters
 /*/*.md
+/*/*/*.md
 !/README.md
 .DS_Store

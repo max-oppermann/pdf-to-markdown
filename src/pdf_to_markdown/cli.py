@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -17,8 +18,12 @@ import pymupdf4llm
 from pymupdf4llm.ocr import OCRMode
 
 from . import ocr
-from .chapters import Chapter, chapter_markdown, find_chapters
+from .chapters import Chapter, chapters_markdown, find_chapters, find_endnotes, plain
 from .glyph_repair import BAD_UNICODE, BASE_FLAGS, expand_ligatures, repair_glyphs
+from .notes import text_taken_for_footers, tidy_footnotes
+from .paragraphs import join_split_paragraphs, tidy_picture_text
+from .printed_contents import printed_outline
+from .text_layer import corrected_text, finish_hyphens
 
 MAX_UNREADABLE_SHARE = 0.1
 OMITTED_PICTURE_PATTERN = re.compile(
@@ -37,6 +42,12 @@ def build_parser() -> argparse.ArgumentParser:
             "Convert the single PDF in a folder into compact Markdown, saved next "
             "to the PDF unless --vault names another folder."
         )
+    )
+    parser.add_argument(
+        "pdf",
+        type=Path,
+        nargs="?",
+        help="The PDF to convert, if its folder contains more than one.",
     )
     parser.add_argument(
         "-d",
@@ -150,6 +161,7 @@ def strip_bullet_glyphs(markdown: str) -> str:
     A font without a Unicode map for its bullet can make the bullet come out as a
     letter. When list items keep starting with the same lone letter, it is not text.
     """
+    markdown = re.sub(r"^(\s*- )[•▪●◦‣] +", r"\1", markdown, flags=re.MULTILINE)
     letters = re.findall(r"^\s*- ([a-z]) (?=\S)", markdown, re.MULTILINE)
     if not letters:
         return markdown
@@ -162,6 +174,10 @@ def strip_bullet_glyphs(markdown: str) -> str:
 def compact_markdown(markdown: str) -> str:
     markdown = OMITTED_PICTURE_PATTERN.sub("", markdown)
     markdown = strip_bullet_glyphs(markdown)
+    # The mark that some books print at the end of an article.
+    markdown = re.sub(
+        r"[ \t]*(\*\*)?[■□◼](\*\*)?[ \t]*$", "", markdown, flags=re.MULTILINE
+    )
     lines = markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     compacted: list[str] = []
     blank_count = 0
@@ -209,23 +225,6 @@ def add_frontmatter(
     return frontmatter + markdown
 
 
-def footnotes_taken_for_footers(page: pymupdf.Page, chunk: dict) -> str:
-    """Recover footnotes that layout analysis omits as page footers.
-
-    This happens when a page has just one footnote. Unlike a footer, it starts with
-    a number that is cited in the text of the page.
-    """
-    notes = ""
-    for box in chunk["page_boxes"]:
-        if box["class"] != "page-footer":
-            continue
-        text = " ".join(page.get_textbox(box["bbox"]).split())
-        number = re.match(r"(\d+) \S", text)
-        if number and f"<sup>{number[1]}</sup>" in chunk["text"]:
-            notes += f"> {text}\n\n"
-    return notes
-
-
 def convert_pdf_pages(
     pdf_path: Path,
     *,
@@ -234,6 +233,7 @@ def convert_pdf_pages(
     show_progress: bool,
 ) -> list[str]:
     """The Markdown of each page."""
+    ocr_pages: dict[int, str] = {}  # with the text that the page had before
 
     def ocr_page_without_text(page: pymupdf.Page, **options) -> None:
         # Pages with text of their own can still contain figures. Reading those
@@ -241,28 +241,38 @@ def convert_pdf_pages(
         text = page.get_text(flags=BASE_FLAGS)
         garbled = text.count(BAD_UNICODE) > MAX_UNREADABLE_SHARE * len(text)
         if garbled or not has_substantive_text(text):
+            ocr_pages[page.number] = plain(text)
             ocr.ocr_page(page, **options)
+
+    def tidy(number: int, markdown: str) -> str:
+        markdown = tidy_picture_text(markdown, ocr=number in ocr_pages)
+        own_text = ocr_pages.get(number)
+        if own_text and not has_substantive_text(markdown):
+            # A photo on a typeset page. What OCR read in it is not text of the book.
+            blocks = markdown.split("\n\n")
+            markdown = "\n\n".join(b for b in blocks if plain(b) in own_text)
+        return tidy_footnotes(markdown)
 
     def extract(document: pymupdf.Document, ocr_mode: OCRMode) -> list[str]:
         forced = ocr_mode == OCRMode.FORCE_DROP_OLD
-        chunks = pymupdf4llm.to_markdown(
-            document,
-            embed_images=False,
-            footer=keep_page_headers,
-            header=keep_page_headers,
-            ignore_images=True,
-            ocr_function=ocr.ocr_page if forced else ocr_page_without_text,
-            page_chunks=True,
-            show_progress=show_progress,
-            use_ocr=ocr_mode,
-            write_images=False,
-        )
-        if keep_page_headers:
-            return [chunk["text"] for chunk in chunks]
-        return [
-            chunk["text"] + footnotes_taken_for_footers(page, chunk)
-            for page, chunk in zip(document, chunks, strict=True)
-        ]
+        with corrected_text(document):
+            chunks = pymupdf4llm.to_markdown(
+                document,
+                embed_images=False,
+                footer=keep_page_headers,
+                header=keep_page_headers,
+                ignore_images=True,
+                ocr_function=ocr.ocr_page if forced else ocr_page_without_text,
+                page_chunks=True,
+                show_progress=show_progress,
+                use_ocr=ocr_mode,
+                write_images=False,
+            )
+        texts = [chunk["text"] for chunk in chunks]
+        if not keep_page_headers:
+            footers = text_taken_for_footers(document, chunks)
+            texts = [text + footer for text, footer in zip(texts, footers)]
+        return [tidy(number, text) for number, text in enumerate(texts)]
 
     with pymupdf.open(pdf_path) as document:
         repair = repair_glyphs(document)
@@ -279,7 +289,7 @@ def convert_pdf_pages(
             if not has_substantive_text("".join(pages)):
                 pages = extract(document, OCRMode.FORCE_DROP_OLD)
 
-    return [expand_ligatures(page) for page in pages]
+    return [finish_hyphens(expand_ligatures(page)) for page in pages]
 
 
 def warn_about_unreadable(markdown: str) -> None:
@@ -296,14 +306,39 @@ def safe_file_name(name: str) -> str:
     return " ".join(name.split())[:200].rstrip(" .")
 
 
-def read_book_details(
-    pdf_path: Path, include: tuple[str, ...] = ()
-) -> tuple[list[Chapter], str, str]:
+def chapter_label(document: pymupdf.Document) -> str:
+    """What to call a chapter that the book only numbers, going by its language."""
+    middle = document.page_count // 2
+    text = " ".join(page.get_text() for page in document.pages(middle // 2, middle + 1))
+    words = Counter(re.findall(r"\w+", text.lower()))
+    german = words["der"] + words["und"] + words["nicht"]
+    return "Kapitel" if german > words["the"] + words["and"] else "Chapter"
+
+
+@dataclass
+class Book:
+    chapters: list[Chapter]
+    endnotes: tuple[str, range] | None  # title and pages
+    author: str
+    title: str
+
+
+def read_book(pdf_path: Path, include: tuple[str, ...] = ()) -> Book:
     """The chapters, author and title that the PDF itself declares."""
     with pymupdf.open(pdf_path) as document:
-        chapters = find_chapters(document.get_toc(), document.page_count, include)
+        label = chapter_label(document)
+        toc = document.get_toc()
+        chapters = find_chapters(toc, document.page_count, include, label)
+        if not any(chapter.number is not None for chapter in chapters):
+            toc = printed_outline(document)
+            chapters = find_chapters(toc, document.page_count, include, label)
         metadata = document.metadata or {}
-    return chapters, metadata.get("author") or "", metadata.get("title") or ""
+        return Book(
+            chapters,
+            find_endnotes(toc, document.page_count),
+            metadata.get("author") or "",
+            metadata.get("title") or "",
+        )
 
 
 def write_then_move(markdown: str, source_dir: Path, destination: Path) -> None:
@@ -337,7 +372,8 @@ def convert_with_options(pdf_path: Path, args: argparse.Namespace) -> list[str]:
 
 
 def write_chapters(pdf_path: Path, target_dir: Path, args: argparse.Namespace) -> int:
-    chapters, author, title = read_book_details(pdf_path, tuple(args.include))
+    book = read_book(pdf_path, tuple(args.include))
+    chapters = book.chapters
     for wanted in args.include:
         if not any(
             chapter.number is None
@@ -345,14 +381,15 @@ def write_chapters(pdf_path: Path, target_dir: Path, args: argparse.Namespace) -
             for chapter in chapters
         ):
             raise ConversionError(
-                f"No bookmark outside the chapters starts with {wanted!r}."
+                f"No bookmark or entry of the table of contents outside the chapters "
+                f"starts with {wanted!r}."
             )
-    author = args.author or author
-    title = args.title or title
+    author = args.author or book.author
+    title = args.title or book.title
     if not chapters:
         raise ConversionError(
-            f"{pdf_path.name} has no bookmarks for numbered chapters, so it cannot "
-            "be split."
+            f"{pdf_path.name} has neither bookmarks nor a printed table of contents "
+            "with numbered chapters, so it cannot be split."
         )
     if not author or not title:
         raise ConversionError(
@@ -380,7 +417,10 @@ def write_chapters(pdf_path: Path, target_dir: Path, args: argparse.Namespace) -
 
     pages = convert_with_options(pdf_path, args)
     folder.mkdir(exist_ok=True)
-    markdowns = [chapter_markdown(chapter, pages) for chapter in chapters]
+    markdowns = [
+        join_split_paragraphs(markdown)
+        for markdown in chapters_markdown(chapters, pages, book.endnotes)
+    ]
     warn_about_unreadable("".join(markdowns))
     for chapter, name, markdown in zip(chapters, names, markdowns):
         details: dict[str, str | int] = {"author": author, "book_title": title}
@@ -399,19 +439,25 @@ def run(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    source_dir = args.directory.expanduser().resolve()
+    if args.pdf:
+        pdf_path = args.pdf.expanduser().absolute()
+        if not pdf_path.is_file() or pdf_path.suffix.lower() != ".pdf":
+            raise ConversionError(f"Not a PDF file: {pdf_path}")
+        source_dir = pdf_path.parent
+    else:
+        source_dir = args.directory.expanduser().resolve()
+        pdf_path = discover_single_pdf(source_dir)
     target_dir = args.vault.expanduser().resolve() if args.vault else source_dir
     if not target_dir.is_dir():
         raise ConversionError(f"Destination folder does not exist: {target_dir}")
 
-    pdf_path = discover_single_pdf(source_dir)
     if args.split_chapters:
         return write_chapters(pdf_path, target_dir, args)
 
     note_name = f"{pdf_path.stem}.md"
     destination = next_available_note_path(target_dir, note_name, args.overwrite)
 
-    markdown = "".join(convert_with_options(pdf_path, args))
+    markdown = join_split_paragraphs("".join(convert_with_options(pdf_path, args)))
     warn_about_unreadable(markdown)
     markdown = add_frontmatter(compact_markdown(markdown), pdf_path)
     write_then_move(markdown, source_dir, destination)

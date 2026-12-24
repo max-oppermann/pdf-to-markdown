@@ -11,11 +11,12 @@ paste into LLM context windows.
 - Finds the only `.pdf` file in the current folder.
 - Converts it to Markdown with PyMuPDF's layout analysis (`pymupdf4llm`).
 - Omits images and repeated page headers/footers by default to reduce noise.
+- Puts note numbers, hyphens and split words right that the PDF garbles.
 - Repairs characters that the PDF's fonts fail to identify, such as `e�forts`,
   `speci��c` or `Stra�e`, or identify wrongly, such as `signi!cant`.
 - Reads scanned pages with RapidOCR, which runs locally.
 - Saves the `.md` file next to the PDF, or in a folder of your choice.
-- Can split a book into one file per chapter.
+- Can split a book into one file per chapter, each with its own notes.
 
 ## Requirements
 
@@ -38,6 +39,12 @@ Move one PDF into this project folder, then run:
 uv run pdf-to-markdown
 ```
 
+If the folder contains several PDFs, name the one to convert:
+
+```bash
+uv run pdf-to-markdown "books to convert/Some Book.pdf"
+```
+
 The Markdown file appears next to the PDF, with the same name. If a file with that
 name already exists, the new one gets a numbered suffix, such as `Paper 2.md`.
 
@@ -58,11 +65,15 @@ folder named after the PDF. With `--vault`, that folder is created inside the fo
 you name.
 
 The chapters come from the PDF's bookmarks, which must name them like
-`Kapitel 1 ...`, `Chapter 1 ...` or `1 ...`, also when they sit inside parts. Each
-chapter must start on a new page. Everything that is not a numbered chapter is left
+`Kapitel 1 ...`, `Chapter 1 ...` or `1 ...`, also when they sit inside parts. If the
+bookmark is just `Chapter 1`, the name comes from the entry below it. A PDF without
+such bookmarks is split by its printed table of contents instead, if that numbers the
+chapters and gives their pages. Each chapter must start on a new page. Everything that is not a numbered chapter is left
 out: cover, preface, table of contents, part title pages, index. A list of sections
 printed at the start of a chapter is left out as well. Chapter titles and the nesting
-of headings follow the bookmarks. Without `--author` and `--title`, the PDF's own
+of headings follow the bookmarks. Headings that the bookmarks do not list are nested
+below them by font size. Notes collected at the end of the book, under a bookmark such
+as `Notes` or `Anmerkungen`, are added to the chapter they belong to. Without `--author` and `--title`, the PDF's own
 metadata is used.
 
 Unnumbered parts that you want too, such as an introduction or a glossary, can be
@@ -109,9 +120,25 @@ Other PDFs name their glyphs correctly (`f_i`) but map them to the wrong text, s
 ligature comes out as punctuation: `signi!cant`, `di#cult`, `$ag`. Where a font's
 map gives a glyph back its own code, the converter uses the glyph's name instead.
 
-Two smaller repairs: a bullet symbol that comes out as a letter, as in `- r Text`,
-is removed, and a footnote that is the only one on its page is kept rather than
-dropped as a page footer.
+Some text is readable but in the wrong place or form. The converter corrects this
+before the layout analysis writes the Markdown:
+
+- Note numbers that are drawn after their line return to the word they belong to.
+- A hyphen at the end of a line is only dropped if it is not part of the word. It stays
+  in `Rechts- und Amtshilfe`, `al-Qaeda`, and in words that the document also hyphenates
+  in the middle of a line.
+- Spaces that the next letter is printed over are removed (`Ent wicklung`).
+- Underlining is ignored. It mostly marks links, and Markdown has no equivalent.
+
+Paragraphs that a page or column break splits are joined, and footnotes or captions in
+between move behind them. Every footnote gets its own paragraph. A footnote or line of
+text that layout analysis takes for a page footer is kept.
+
+Text inside pictures is kept only where it is useful: boxes with whole sentences become
+paragraphs, and the labels of a diagram become one line, `[Text in figure: ...]`. Labels
+read by OCR and photo credits are left out.
+
+A bullet symbol that comes out as a letter, as in `- r Text`, is removed.
 
 PDF extraction is not perfect. Complex tables, mathematical notation, footnotes,
 multi-column layouts, and malformed embedded fonts may still need manual cleanup.
