@@ -11,6 +11,7 @@ paste into LLM context windows.
 - Finds the only `.pdf` file in the current folder.
 - Converts it to Markdown with PyMuPDF's layout analysis (`pymupdf4llm`).
 - Omits images and repeated page headers/footers by default to reduce noise.
+- Can save the figures, tables and photos as image files and refer to them in the text.
 - Puts note numbers, hyphens and split words right that the PDF garbles.
 - Repairs characters that the PDF's fonts fail to identify, such as `e�forts`,
   `speci��c` or `Stra�e`, or identify wrongly, such as `signi!cant`.
@@ -33,17 +34,14 @@ uv sync
 
 ## Use
 
-Move one PDF into this project folder, then run:
+Create a folder called `books` in this project folder and put your PDFs there. Git
+ignores it, so nothing in it can end up in the repository. Then name the PDF to convert:
 
 ```bash
-uv run pdf-to-markdown
+uv run pdf-to-markdown "books/Some Book.pdf"
 ```
 
-If the folder contains several PDFs, name the one to convert:
-
-```bash
-uv run pdf-to-markdown "books to convert/Some Book.pdf"
-```
+Without a name, the only PDF in the current folder is converted.
 
 The Markdown file appears next to the PDF, with the same name. If a file with that
 name already exists, the new one gets a numbered suffix, such as `Paper 2.md`.
@@ -84,6 +82,47 @@ number, so they sort first:
 uv run pdf-to-markdown --split-chapters --include "Introduction" --include "Glossary"
 ```
 
+### Figures
+
+```bash
+uv run pdf-to-markdown --images "books/Some Book.pdf"
+```
+
+This also saves the figures, tables and photos as PNG files, in a folder next to the
+Markdown. In the text, a line such as this stands where the figure belongs:
+
+```markdown
+![Figure 1.3](some-book-5553-images/some-book-5553-p008-figure-1-3.png)
+```
+
+The name contains the page of the PDF and the number that the caption gives the figure.
+The caption itself is only in the text, not in the image, so it cannot give away the
+answer on a flashcard. The four characters after the title are derived from the PDF, which
+keeps the names of two books apart. Works with `--split-chapters` as well.
+
+In a scan, the whole page is one image, and layout analysis cannot tell where a figure
+ends. A scanned page with a figure is therefore saved as a whole, to be cropped by hand. A
+PDF made from an EPUB gives much better results.
+
+### Flashcards with images
+
+A text file for Anki can use the images by name, in any field:
+
+```
+What does the game tree look like?<br>{{c1::<img src="some-book-5553-p008-figure-1-3.png">}}
+```
+
+The images themselves have to be in Anki's media folder. This copies those that the cards
+use, and only those:
+
+```bash
+uv run copy-card-images "books/Some Book cards.txt"
+```
+
+It looks for them in the folder of the text file and the folders inside it, and finds the
+Anki profile on its own. If an image is missing, nothing is copied. Then import the text
+file in Anki as usual.
+
 ## Options
 
 ```bash
@@ -92,6 +131,7 @@ uv run pdf-to-markdown --keep-page-headers
 uv run pdf-to-markdown --force-ocr
 uv run pdf-to-markdown --vault "/path/to/other/folder"
 uv run pdf-to-markdown --split-chapters
+uv run pdf-to-markdown --images
 ```
 
 - `--overwrite` replaces an existing Markdown file with the same name.
@@ -102,6 +142,7 @@ uv run pdf-to-markdown --split-chapters
   folder instead.
 - `--split-chapters` writes one file per chapter, as described above.
 - `--include` adds an unnumbered part to `--split-chapters`, as described above.
+- `--images` saves the figures, tables and photos, as described above.
 
 ## PDF Extraction Notes
 

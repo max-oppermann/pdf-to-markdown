@@ -19,6 +19,7 @@ from pymupdf4llm.ocr import OCRMode
 
 from . import ocr
 from .chapters import Chapter, chapters_markdown, find_chapters, find_endnotes, plain
+from .figures import Figures, is_image, without_images
 from .glyph_repair import BAD_UNICODE, BASE_FLAGS, expand_ligatures, repair_glyphs
 from .notes import text_taken_for_footers, tidy_footnotes
 from .paragraphs import join_split_paragraphs, tidy_picture_text
@@ -92,6 +93,14 @@ def build_parser() -> argparse.ArgumentParser:
             "Write one Markdown file per chapter into a folder named after the PDF. "
             "Needs a PDF with bookmarks. Leaves out everything that is not a "
             "chapter, such as the table of contents and the index."
+        ),
+    )
+    parser.add_argument(
+        "--images",
+        action="store_true",
+        help=(
+            "Also save the figures, tables and photos as image files, in a folder "
+            "next to the Markdown, and refer to them where they belong in the text."
         ),
     )
     parser.add_argument(
@@ -197,7 +206,8 @@ def compact_markdown(markdown: str) -> str:
 
 
 def has_substantive_text(markdown: str) -> bool:
-    return sum(1 for character in markdown if character.isalnum()) >= 80
+    text = without_images(markdown)
+    return sum(1 for character in text if character.isalnum()) >= 80
 
 
 def yaml_string(value: str) -> str:
@@ -231,6 +241,7 @@ def convert_pdf_pages(
     force_ocr: bool,
     keep_page_headers: bool,
     show_progress: bool,
+    figures: Figures | None = None,
 ) -> list[str]:
     """The Markdown of each page."""
     ocr_pages: dict[int, str] = {}  # with the text that the page had before
@@ -250,7 +261,9 @@ def convert_pdf_pages(
         if own_text and not has_substantive_text(markdown):
             # A photo on a typeset page. What OCR read in it is not text of the book.
             blocks = markdown.split("\n\n")
-            markdown = "\n\n".join(b for b in blocks if plain(b) in own_text)
+            markdown = "\n\n".join(
+                b for b in blocks if is_image(b) or plain(b) in own_text
+            )
         return tidy_footnotes(markdown)
 
     def extract(document: pymupdf.Document, ocr_mode: OCRMode) -> list[str]:
@@ -268,6 +281,8 @@ def convert_pdf_pages(
                 use_ocr=ocr_mode,
                 write_images=False,
             )
+        if figures:
+            figures.add_references(chunks)
         texts = [chunk["text"] for chunk in chunks]
         if not keep_page_headers:
             footers = text_taken_for_footers(document, chunks)
@@ -362,12 +377,15 @@ def write_then_move(markdown: str, source_dir: Path, destination: Path) -> None:
             temp_path.unlink(missing_ok=True)
 
 
-def convert_with_options(pdf_path: Path, args: argparse.Namespace) -> list[str]:
+def convert_with_options(
+    pdf_path: Path, args: argparse.Namespace, figures: Figures | None
+) -> list[str]:
     return convert_pdf_pages(
         pdf_path,
         force_ocr=args.force_ocr,
         keep_page_headers=args.keep_page_headers,
         show_progress=not args.no_progress,
+        figures=figures,
     )
 
 
@@ -415,7 +433,8 @@ def write_chapters(pdf_path: Path, target_dir: Path, args: argparse.Namespace) -
             "Use --overwrite to replace them."
         )
 
-    pages = convert_with_options(pdf_path, args)
+    figures = Figures(pdf_path, f"{author} {title}") if args.images else None
+    pages = convert_with_options(pdf_path, args, figures)
     folder.mkdir(exist_ok=True)
     markdowns = [
         join_split_paragraphs(markdown)
@@ -432,6 +451,8 @@ def write_chapters(pdf_path: Path, target_dir: Path, args: argparse.Namespace) -
 
     print(f"Converted {pdf_path.name}")
     print(f"{len(chapters)} chapter files: {folder}")
+    if figures:
+        figures.save("".join(markdowns), folder)
     return 0
 
 
@@ -457,13 +478,17 @@ def run(argv: list[str] | None = None) -> int:
     note_name = f"{pdf_path.stem}.md"
     destination = next_available_note_path(target_dir, note_name, args.overwrite)
 
-    markdown = join_split_paragraphs("".join(convert_with_options(pdf_path, args)))
+    figures = Figures(pdf_path, pdf_path.stem) if args.images else None
+    pages = convert_with_options(pdf_path, args, figures)
+    markdown = join_split_paragraphs("".join(pages))
     warn_about_unreadable(markdown)
     markdown = add_frontmatter(compact_markdown(markdown), pdf_path)
     write_then_move(markdown, source_dir, destination)
 
     print(f"Converted {pdf_path.name}")
     print(f"Markdown note: {destination}")
+    if figures:
+        figures.save(markdown, target_dir)
     return 0
 
 

@@ -5,7 +5,12 @@ __pycache__/
 build/
 dist/
 
+# Textbooks with everything made from them: Markdown, images and cards
+/books/
+/Claude outputs/
+
 *.pdf
+*-images/
 /*.md
 # Chapter folders from --split-chapters
 /*/*.md

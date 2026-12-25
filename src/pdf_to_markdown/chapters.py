@@ -10,6 +10,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, replace
 
+from .figures import is_image
 from .notes import collect_endnotes
 
 NAMED_CHAPTER = re.compile(r"(Kapitel|Chapter)\s+(\d+)\b[\s.:–-]*(.*)", re.IGNORECASE)
@@ -175,6 +176,11 @@ def is_heading(block: str) -> bool:
     return block.startswith("#")
 
 
+def first_text(blocks: list[str]) -> int:
+    """Where the text of a page starts, which may be below an image."""
+    return next((i for i, b in enumerate(blocks) if not is_image(b)), len(blocks))
+
+
 def split_fused_heading(block: str, title: str) -> tuple[str, str] | None:
     """Separate a heading that was merged into the start of its paragraph.
 
@@ -249,7 +255,8 @@ def drop_chapter_contents(blocks: list[str]) -> None:
     It runs from a "Contents" heading to the next bold heading or paragraph of
     prose. Without either on the page, nothing is removed.
     """
-    for start, block in enumerate(blocks[:3]):
+    first = first_text(blocks)
+    for start, block in enumerate(blocks[first : first + 3], first):
         if is_heading(block) and plain(block) in CONTENTS_HEADINGS:
             break
     else:
@@ -265,11 +272,11 @@ def drop_printed_title(blocks: list[str], chapter: Chapter) -> bool:
     title = re.sub(r"\d", "", plain(chapter.heading))
     found = False
     while (
-        blocks
-        and is_heading(blocks[0])
-        and re.sub(r"\d", "", plain(blocks[0])) in title
+        (first := first_text(blocks)) < len(blocks)
+        and is_heading(blocks[first])
+        and re.sub(r"\d", "", plain(blocks[first])) in title
     ):
-        del blocks[0]
+        del blocks[first]
         found = True
     return found
 
@@ -299,8 +306,9 @@ def chapter_blocks(chapter: Chapter, pages: list[str]) -> list[str]:
                 title_found = drop_printed_title(blocks, chapter)
             drop_chapter_contents(blocks)
             # A byline in italics is sometimes mistaken for a heading.
-            if blocks and re.fullmatch(r"#+ _[^_]+_", blocks[0]):
-                blocks[0] = blocks[0].lstrip("# ")
+            first = first_text(blocks)
+            if first < len(blocks) and re.fullmatch(r"#+ _[^_]+_", blocks[first]):
+                blocks[first] = blocks[first].lstrip("# ")
         position = 0
         for section in chapter.sections:
             if section.page == number:
