@@ -11,12 +11,16 @@ ends. A scanned page with a figure is saved as a whole.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import unicodedata
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 import pymupdf
+
+from .shapes import drawn_shapes, is_scan, stored_images, text_lines
 
 MIN_AREA = 4000  # in square points. Smaller pictures are icons and bullets.
 MIN_AREA_IN_SCAN = 1000  # Layout analysis often sees only the label of a figure there.
@@ -25,13 +29,15 @@ SCALE = 3  # pixels per point, which is 216 dpi
 MAX_PIXELS = 1600  # of the longer side, when a picture is stored in a higher resolution
 MAX_GROWTH = 1.6
 LABEL_DISTANCE = 80
+FORMULA_DISTANCE = 30
+MIN_FORMULA_HEIGHT = 50
 
 LABEL = re.compile(
     r"(Figure|Fig\.|Table|Map|Chart|Abbildung|Abb\.|Tabelle|Tab\.|Schaubild|Karte)\s*"
     r"((?:[A-Z]|[IVX]+|\d+)(?:[.–-]\d+)*)\b",
     re.IGNORECASE,
 )
-REFERENCE = re.compile(r"^!\[[^\]\n]*\]\([^)\n]*\)$", re.MULTILINE)
+REFERENCE = re.compile(r"^!\[(?!Equation)[^\]\n]*\]\([^)\n]*\)$", re.MULTILINE)
 
 
 def is_image(block: str) -> bool:
@@ -54,53 +60,6 @@ def slug(text: str, length: int = 80) -> str:
 
 
 # --- Where to cut -----------------------------------------------------------------
-
-
-def stored_images(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, float]]:
-    """Where the page shows image files, and their resolution in pixels per point."""
-    return [
-        (pymupdf.Rect(info["bbox"]) & page.rect, info["width"] / width)
-        for info in page.get_image_info()
-        if (width := info["bbox"][2] - info["bbox"][0]) > 0
-    ]
-
-
-def is_scan(page: pymupdf.Page) -> bool:
-    return any(
-        area.get_area() >= 0.9 * page.rect.get_area() for area, _ in stored_images(page)
-    )
-
-
-def drawn_shapes(page: pymupdf.Page) -> list[pymupdf.Rect]:
-    """The areas of lines and shapes. One path can hold several that do not touch."""
-    shapes: list[pymupdf.Rect] = []
-    for drawing in page.get_drawings():
-        end = None
-        for kind, *values in drawing["items"]:
-            if kind in ("re", "qu"):
-                shapes.append(
-                    pymupdf.Rect(values[0].rect if kind == "qu" else values[0])
-                )
-                end = None
-                continue
-            points = [pymupdf.Point(value) for value in values]
-            if end is None or abs(points[0] - end) > 0.1:
-                shapes.append(pymupdf.Rect(points[0], points[0]))
-            for point in points:
-                shapes[-1].include_point(point)
-            end = points[-1]
-    # A line has no area of its own, which would keep it from touching anything.
-    return [shape + (-0.5, -0.5, 0.5, 0.5) for shape in shapes]
-
-
-def text_lines(page: pymupdf.Page) -> list[pymupdf.Rect]:
-    blocks = page.get_text("dict", flags=pymupdf.TEXT_PRESERVE_LIGATURES)["blocks"]
-    return [
-        pymupdf.Rect(line["bbox"])
-        for block in blocks
-        for line in block.get("lines", [])
-        if any(span["text"].strip() for span in line["spans"])
-    ]
 
 
 def add_margin(area: pymupdf.Rect, around: list[pymupdf.Rect]) -> pymupdf.Rect:
@@ -127,7 +86,10 @@ def add_margin(area: pymupdf.Rect, around: list[pymupdf.Rect]) -> pymupdf.Rect:
 
 
 def fit(
-    page: pymupdf.Page, box: pymupdf.Rect, captions: list[tuple[pymupdf.Rect, str]]
+    page: pymupdf.Page,
+    box: pymupdf.Rect,
+    captions: list[tuple[pymupdf.Rect, str]],
+    paragraphs: list[pymupdf.Rect],
 ) -> tuple[pymupdf.Rect, float]:
     """The area to cut out for the box of a figure, and its scale."""
     for image, resolution in stored_images(page):
@@ -139,10 +101,18 @@ def fit(
 
     area = pymupdf.Rect(box)
     limit = MAX_GROWTH * box.get_area()
+    paragraphs = [area for area in paragraphs if not area.intersects(box)]
+
+    def may_include(other: pymupdf.Rect) -> bool:
+        larger = area | other
+        return larger.get_area() <= limit and not any(
+            larger.intersects(paragraph) for paragraph in paragraphs
+        )
+
     shapes = drawn_shapes(page)
     for _ in range(2):  # a line may only touch the figure through another one
         for shape in shapes:
-            if shape.intersects(area) and (area | shape).get_area() <= limit:
+            if shape.intersects(area) and may_include(shape):
                 area |= shape
         for caption, text in captions:
             # The heading of a column or an axis that was taken for a caption
@@ -152,9 +122,15 @@ def fit(
     lines = text_lines(page)
     for line in lines:
         center = (line.tl + line.br) / 2
-        if center in area and (area | line).get_area() <= limit:
+        if center in area and may_include(line):
             area |= line
-    around = [other for other in lines + shapes if other not in area]
+    # The areas of single lines are too high, so that they reach into the figure.
+    lines = [
+        line
+        for line in lines
+        if not any((line.tl + line.br) / 2 in area for area in paragraphs)
+    ]
+    around = [other for other in paragraphs + lines + shapes if other not in area]
     return add_margin(area, around) & page.rect, SCALE
 
 
@@ -165,22 +141,106 @@ def plain_text(markdown: str) -> str:
     return " ".join(re.sub(r"<[^>]+>|[*_#]", "", markdown).split())
 
 
-def find_label(box: pymupdf.Rect, texts: list[tuple[str, pymupdf.Rect, str]]) -> str:
-    """The number that the book gives a figure, as in "Figure 1.3", or nothing."""
-    nearest, label = LABEL_DISTANCE, ""
-    for kind, area, text in texts:
-        match = LABEL.match(text)
-        if not match:
-            continue
+def distance_to(box: pymupdf.Rect, caption: pymupdf.Rect) -> float:
+    """How far a caption stands above or below a box, or infinity if beside it."""
+    if min(caption.x1, box.x1) <= max(caption.x0, box.x0):
+        return math.inf
+    return max(caption.y0 - box.y1, box.y0 - caption.y1, 0)
+
+
+def find_labels(boxes: list[Box]) -> list[tuple[pymupdf.Rect, str]]:
+    """The captions of a page and the numbers they give, as in "Figure 1.3"."""
+    labels = []
+    for box in boxes:
+        match = LABEL.match(box.text)
         # "Table 1.2 shows that ..." starts a paragraph, not a caption.
-        if kind == "text" and text[match.end() :].lstrip(" .:")[:1].islower():
-            continue
-        beside = min(area.x1, box.x1) <= max(area.x0, box.x0)
-        distance = max(area.y0 - box.y1, box.y0 - area.y1, 0)
-        if not beside and distance < nearest:
-            nearest = distance
-            label = f"{match[1].capitalize()} {match[2]}"
-    return label
+        if match and not (
+            box.kind == "text" and box.text[match.end() :].lstrip(" .:")[:1].islower()
+        ):
+            labels.append((box.area, f"{match[1].capitalize()} {match[2]}"))
+    return labels
+
+
+def match_labels(
+    boxes: list[pymupdf.Rect], labels: list[tuple[pymupdf.Rect, str]]
+) -> list[str]:
+    """The label of each box, or nothing. Every caption belongs to one box only.
+
+    A caption can be closer to the next figure than to its own, so the distances of
+    all pairs together have to be as small as possible.
+    """
+
+    @cache
+    def best(index: int, used: frozenset[int]) -> tuple[float, tuple[str, ...]]:
+        if index == len(boxes):
+            return 0, ()
+        cost, rest = best(index + 1, used)
+        options = [(cost + LABEL_DISTANCE, ("", *rest))]
+        for number, (area, label) in enumerate(labels):
+            distance = distance_to(boxes[index], area)
+            if number not in used and distance < LABEL_DISTANCE:
+                cost, rest = best(index + 1, used | {number})
+                options.append((cost + distance, (label, *rest)))
+        return min(options)
+
+    return list(best(0, frozenset())[1])
+
+
+def is_line_of_text(page: pymupdf.Page, area: pymupdf.Rect) -> bool:
+    """A small, wide image, which is how many EPUBs store an equation."""
+    return (
+        area.height >= 6
+        and area.width >= 2.5 * area.height
+        and any(
+            (image & area).get_area() >= 0.8 * area.get_area()
+            for image, _ in stored_images(page)
+        )
+    )
+
+
+# --- What there is on a page ------------------------------------------------------
+
+
+@dataclass
+class Box:
+    """What layout analysis found in one place of a page."""
+
+    number: int
+    kind: str
+    area: pymupdf.Rect
+    text: str
+    start: int  # of the text on the page
+    stop: int
+
+
+def read_boxes(chunk: dict) -> list[Box]:
+    return [
+        Box(
+            number,
+            box["class"],
+            pymupdf.Rect(box["bbox"]),
+            plain_text(chunk["text"][slice(*box["pos"])]),
+            *box["pos"],
+        )
+        for number, box in enumerate(chunk["page_boxes"])
+    ]
+
+
+def find_diagrams(boxes: list[Box]) -> set[int]:
+    """The numbers of diagrams that were taken for formulas, but have a caption."""
+    figures = [box for box in boxes if box.kind in ("picture", "table")]
+    captions = [
+        caption
+        for caption, _ in find_labels(boxes)
+        if not any(distance_to(box.area, caption) < LABEL_DISTANCE for box in figures)
+    ]
+    return {
+        box.number
+        for box in boxes
+        if box.kind == "formula"
+        and box.area.height >= MIN_FORMULA_HEIGHT
+        and any(distance_to(box.area, c) < FORMULA_DISTANCE for c in captions)
+    }
 
 
 # --- The images of a document -----------------------------------------------------
@@ -207,46 +267,58 @@ class Figures:
         self.folder_name = f"{self.prefix}-images"
         self.cutouts: dict[str, Cutout] = {}
 
-    def add_references(self, chunks: list[dict]) -> None:
-        """Refer to each figure in the text of its page, where the figure belongs."""
-        self.cutouts.clear()
-        with pymupdf.open(self.pdf_path) as document:
-            for page, chunk in zip(document, chunks, strict=True):
-                references = self._find(page, chunk)
-                for position, reference in reversed(references):
-                    text = chunk["text"]
-                    chunk["text"] = f"{text[:position]}{reference}\n\n{text[position:]}"
-
-    def _find(self, page: pymupdf.Page, chunk: dict) -> list[tuple[int, str]]:
-        texts = [
-            (
-                box["class"],
-                pymupdf.Rect(box["bbox"]),
-                plain_text(chunk["text"][slice(*box["pos"])]),
-            )
-            for box in chunk["page_boxes"]
+    def references(
+        self, page: pymupdf.Page, boxes: list[Box], diagrams: set[int]
+    ) -> list[tuple[int, int, str]]:
+        """References to the figures of a page, and where in its text they belong."""
+        captions = [(box.area, box.text) for box in boxes if box.kind == "caption"]
+        paragraphs = [
+            box.area for box in boxes if box.kind not in ("picture", "table", "caption")
         ]
         scan = is_scan(page)
-        min_area = MIN_AREA_IN_SCAN if scan else MIN_AREA
-        captions = [(area, text) for kind, area, text in texts if kind == "caption"]
-        boxes = [
-            (box["class"], area, box["pos"][0])
-            for box, (_, area, _) in zip(chunk["page_boxes"], texts, strict=True)
-            if box["class"] in ("picture", "table") and area.get_area() >= min_area
+        kinds = ("picture", "table", "formula") if scan else ("picture", "table")
+        found = [
+            box
+            for box in boxes
+            if box.number in diagrams
+            or box.kind in kinds
+            and (
+                box.area.get_area() >= (MIN_AREA_IN_SCAN if scan else MIN_AREA)
+                or is_line_of_text(page, box.area)
+            )
         ]
         if scan:
-            if not boxes and not any(LABEL.match(text) for _, text in captions):
+            if not found and not any(LABEL.match(text) for _, text in captions):
                 return []
-            position = min((position for _, _, position in boxes), default=0)
+            position = min((box.start for box in found), default=0)
             cutout = Cutout(page.number, page.rect, SCALE, whole_page=True)
             alt = f"Scanned page {page.number + 1}"
-            return [(position, self._refer(cutout, "whole page", alt))]
-        references = []
-        for kind, box, position in boxes:
-            label = find_label(box, texts) or kind.capitalize()
-            cutout = Cutout(page.number, *fit(page, box, captions), whole_page=False)
-            references.append((position, self._refer(cutout, label, label)))
-        return references
+            reference = self._refer(cutout, "whole page", alt)
+            return [(position, position, f"{reference}\n\n")]
+        edits = []
+        names = match_labels([box.area for box in found], find_labels(boxes))
+        for box, name in zip(found, names, strict=True):
+            label = name or ("Table" if box.kind == "table" else "Picture")
+            area, scale = fit(page, box.area, captions, paragraphs)
+            cutout = Cutout(page.number, area, scale, whole_page=False)
+            reference = self._refer(cutout, label, label)
+            edits.append((box.start, box.start, f"{reference}\n\n"))
+        return edits
+
+    def equation(
+        self,
+        page: pymupdf.Page,
+        area: pymupdf.Rect,
+        number: str,
+        paragraphs: list[pymupdf.Rect],
+    ) -> str:
+        """A reference to the image of an equation, unless the page is a scan."""
+        if is_scan(page):
+            return ""  # the whole page is saved
+        area, scale = fit(page, area, [], paragraphs)
+        cutout = Cutout(page.number, area, scale, whole_page=False)
+        alt = f"Equation ({number})" if number else "Equation"
+        return self._refer(cutout, alt, alt)
 
     def _refer(self, cutout: Cutout, name: str, alt: str) -> str:
         stem = f"{self.prefix}-p{cutout.page + 1:03}-{slug(name)}"
@@ -273,6 +345,11 @@ class Figures:
                 document[cutout.page].get_pixmap(
                     matrix=matrix, clip=cutout.area, alpha=False
                 ).save(folder / name)
+        equations = sum(markdown.count(f"![Equation{end}") for end in ("]", " ("))
         print(f"Images: {len(used)} in {folder}")
+        if equations:
+            print(
+                f"Equations among them that could not be written as LaTeX: {equations}"
+            )
         if scans := sum(cutout.whole_page for cutout in used.values()):
             print(f"Whole scanned pages that still need cropping: {scans}")

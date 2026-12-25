@@ -44,6 +44,28 @@ CODE_FLAGS = BASE_FLAGS | pymupdf.TEXT_CID_FOR_UNKNOWN_UNICODE
 # PyMuPDF raises either, depending on the call.
 MALFORMED = (RuntimeError, pymupdf.mupdf.FzErrorBase)
 
+# The names that TeX gives the symbols in its fonts for large characters. A size such as
+# "Big" or "display" follows. No standard list of glyph names knows them.
+LARGE_SYMBOLS = {
+    "parenleft": "(", "parenright": ")", "bracketleft": "[", "bracketright": "]",
+    "braceleft": "{", "braceright": "}", "angbracketleft": "⟨", "angbracketright": "⟩",
+    "radical": "√", "summation": "∑", "product": "∏", "integral": "∫",
+    "union": "⋃", "intersection": "⋂", "slash": "/",
+}  # fmt: skip
+LARGE_SYMBOL = re.compile(rf"({'|'.join(LARGE_SYMBOLS)})(?:[bB]igg?|text|display)")
+# TeX's own font for large characters does not even name them in the PDF, but its codes
+# are the same everywhere.
+TEX_LARGE_FONT = re.compile(r"(cm|lm|mt|tx|px)ex(tension)?\d*(regular)?$")
+TEX_LARGE_CODES = {
+    **dict.fromkeys((0, 16, 18, 32), "("), **dict.fromkeys((1, 17, 19, 33), ")"),
+    **dict.fromkeys((2, 20, 34, 104), "["), **dict.fromkeys((3, 21, 35, 105), "]"),
+    **dict.fromkeys((8, 26, 40, 110), "{"), **dict.fromkeys((9, 27, 41, 111), "}"),
+    **dict.fromkeys((10, 28, 42, 68), "⟨"), **dict.fromkeys((11, 29, 43, 69), "⟩"),
+    **dict.fromkeys((80, 88), "∑"), **dict.fromkeys((81, 89), "∏"),
+    **dict.fromkeys((82, 90), "∫"), **dict.fromkeys((83, 91), "⋃"),
+    **dict.fromkeys((84, 92), "⋂"), **dict.fromkeys((112, 113, 114, 115), "√"),
+}  # fmt: skip
+
 Origin = tuple[float, float]
 
 
@@ -397,6 +419,8 @@ def count_unreadable(pages: list[dict[Origin, str]]) -> int:
 
 def glyph_name_text(name: str) -> str | None:
     """The text of a glyph name such as "f_i", "b.sc" or "uni2212", if it has one."""
+    if large := LARGE_SYMBOL.fullmatch(name):
+        return LARGE_SYMBOLS[large[1]]
     text = ""
     for part in name.split(".")[0].split("_"):
         if found := re.fullmatch(r"uni((?:[0-9A-F]{4})+)|u([0-9A-F]{4,6})", part):
@@ -454,13 +478,25 @@ def contradicted_maps(
     right text for each code, by the xref of the font.
     """
     found = {}
-    for font in (font for same_named in fonts.values() for font in same_named):
+    for name, font in ((name, f) for name, same in fonts.items() for f in same):
         if font.code_digits != 2:
             continue
         repairs = standard_encoding_repairs(document, font)
+        has_encoding = document.xref_get_key(font.xref, "Encoding")[0] != "null"
+        if TEX_LARGE_FONT.search(name) and not has_encoding:
+            repairs |= {
+                code: text
+                for code, text in TEX_LARGE_CODES.items()
+                if code not in font.mapping
+            }
         for code, glyph in differences(document, font.xref).items():
             text = glyph_name_text(glyph)
-            if text and text != chr(code) and font.mapping.get(code) == chr(code):
+            known = font.mapping.get(code)
+            # MuPDF takes only the "T" of a ligature "T_h" that the map leaves out.
+            wrong = known == chr(code) or (known is None and "_" in glyph)
+            if LARGE_SYMBOL.fullmatch(glyph):
+                wrong = wrong or known is None or is_unreadable(known[:1])
+            if text and text != chr(code) and wrong:
                 repairs[code] = text
         if repairs:
             found[font.xref] = repairs

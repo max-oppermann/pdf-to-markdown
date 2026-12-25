@@ -13,6 +13,7 @@ paste into LLM context windows.
 - Omits images and repeated page headers/footers by default to reduce noise.
 - Can save the figures, tables and photos as image files and refer to them in the text.
 - Puts note numbers, hyphens and split words right that the PDF garbles.
+- Writes displayed equations as LaTeX, and marks indices and exponents in the text.
 - Repairs characters that the PDF's fonts fail to identify, such as `e�forts`,
   `speci��c` or `Stra�e`, or identify wrongly, such as `signi!cant`.
 - Reads scanned pages with RapidOCR, which runs locally.
@@ -123,6 +124,26 @@ It looks for them in the folder of the text file and the folders inside it, and 
 Anki profile on its own. If an image is missing, nothing is copied. Then import the text
 file in Anki as usual.
 
+### Equations
+
+A displayed equation becomes LaTeX, with its number if it has one:
+
+```markdown
+$$p_{\text{B}} < \frac{(a_{\text{DC}} - a_{\text{SQ}})}{(a_{\text{DC}} - a_{\text{DD}})} = a_{\text{m}}. \tag{1.4}$$
+```
+
+Nothing is guessed here. The PDF says which characters there are, how large they are and
+where they stand, and the structure follows from that. If something remains unclear, such
+as a matrix, or a symbol that does not look like what the PDF says it is, there is no
+LaTeX. With `--images`, such an equation is saved as an image, and
+the text refers to it with `![Equation (1.4)](...)`. Without `--images`, the text only
+says where it is: `[Equation on page 3 of the PDF, roughly: ...]`.
+
+The text of a scan comes from OCR, which is not reliable enough for equations. With
+`--images`, a scanned page with an equation is saved as a whole.
+
+Indices in the running text are written as `_a_<sub>DD</sub>`.
+
 ## Options
 
 ```bash
@@ -183,6 +204,7 @@ A bullet symbol that comes out as a letter, as in `- r Text`, is removed.
 
 PDF extraction is not perfect. Complex tables, mathematical notation, footnotes,
 multi-column layouts, and malformed embedded fonts may still need manual cleanup.
+Mathematics in the running text can lose accents and spaces.
 
 ## Licensing
 

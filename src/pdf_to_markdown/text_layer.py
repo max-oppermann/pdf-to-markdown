@@ -10,6 +10,8 @@ in ways that can no longer be repaired in the finished Markdown:
 - Every hyphen at the end of a line is dropped, also in "Rechts- und Amtshilfe".
 - Invisible white copies of note numbers appear in the text.
 - A space that the next letter is printed over looks like a gap: "Ent wicklung".
+- Subscripts are not marked, and after an index that is set below an exponent, the rest
+  of the line counts as superscript and loses its spaces.
 """
 
 from __future__ import annotations
@@ -25,6 +27,9 @@ import pymupdf
 SOFT_HYPHEN = "\N{SOFT HYPHEN}"
 # Stands for a hyphen that must survive the joining of lines, until finish_hyphens().
 KEPT_HYPHEN = "\ue0ad"
+# Stand for <sub> and </sub> until finish_subscripts(), so that nothing takes the tags
+# for letters.
+SUBSCRIPT_START, SUBSCRIPT_END = "\ue0b1", "\ue0b2"
 WHITE = 0xFFFFFF
 CONJUNCTIONS = {"und", "oder", "bzw", "sowie", "and", "or"}
 WORD = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
@@ -282,6 +287,72 @@ def place_note_numbers(blocks: list[dict], raw_blocks: list[dict]) -> None:
         line["spans"] = [span for span, _ in pieces]
 
 
+# --- Indices ----------------------------------------------------------------------
+
+
+def clear_false_superscripts(blocks: list[dict]) -> None:
+    """Text on the baseline of its line is not superscript, whatever MuPDF says."""
+    for line in text_lines(blocks):
+        spans = [span for span in line["spans"] if span["text"].strip()]
+        if not spans or not is_horizontal(line):
+            continue
+        largest = max(span["size"] for span in spans)
+        baselines: Counter[float] = Counter()
+        for span in spans:
+            if span["size"] >= 0.85 * largest:
+                baselines[round(span["origin"][1], 1)] += len(span["text"].strip())
+        baseline = baselines.most_common(1)[0][0]
+        for span in line["spans"]:
+            on_baseline = abs(span["origin"][1] - baseline) < 0.1 * span["size"]
+            regular = span["size"] >= 0.85 * largest and on_baseline
+            if len(spans) > 1 and (regular or not span["text"].strip()):
+                span["flags"] &= ~SUPERSCRIPT
+
+
+def mark_subscripts(blocks: list[dict]) -> None:
+    """Mark small text that stands a little below the letter in front of it."""
+    spans = [
+        span
+        for line in text_lines(blocks)
+        if is_horizontal(line)
+        for span in line["spans"]
+        if span["text"].strip()
+    ]
+    spans.sort(key=lambda span: span["bbox"][0])
+    bases: dict[int, dict] = {}  # of the indices, which can consist of several spans
+    for index, span in enumerate(spans):
+        size, (x, y) = span["size"], span["origin"]
+        for before in reversed(spans[max(0, index - 40) : index]):
+            if not -0.5 * size < x - before["bbox"][2] < 0.35 * size:
+                continue
+            base = bases.get(id(before), before)
+            if (
+                1.15 * size < base["size"] < 2.2 * size
+                and 0.1 * base["size"] < y - base["origin"][1] < 0.5 * base["size"]
+                and base["text"][-1:].strip()
+            ):
+                bases[id(span)] = base
+                span["text"] = f"{SUBSCRIPT_START}{span['text'].strip()}{SUBSCRIPT_END}"
+                span["flags"] &= ~SUPERSCRIPT
+                break
+        else:
+            # The rest of an index that did not fit on the line before
+            following = spans[index + 1 : index + 40]
+            if any(
+                0 < after["bbox"][0] - span["bbox"][2] + 0.1 * size < 0.5 * size
+                and 1.15 * size < after["size"] < 2.2 * size
+                and 0.1 * after["size"] < y - after["origin"][1] < 0.5 * after["size"]
+                for after in following
+            ):
+                span["text"] = f"{SUBSCRIPT_START}{span['text'].strip()}{SUBSCRIPT_END}"
+
+
+def finish_subscripts(markdown: str) -> str:
+    markdown = re.sub(rf"{SUBSCRIPT_END}\s*{SUBSCRIPT_START}", " ", markdown)
+    markdown = re.sub(rf" +([*_]*){SUBSCRIPT_START}", rf"\1{SUBSCRIPT_START}", markdown)
+    return markdown.replace(SUBSCRIPT_START, "<sub>").replace(SUBSCRIPT_END, "</sub>")
+
+
 # --- Spans ------------------------------------------------------------------------
 
 
@@ -327,6 +398,8 @@ def clean_blocks(
     drop_white_numbers(blocks)
     drop_curved_text(blocks)
     remove_empty_lines(blocks)
+    clear_false_superscripts(blocks)
+    mark_subscripts(blocks)
     merge_spans(blocks)
     clean_hyphens(blocks, words)
 

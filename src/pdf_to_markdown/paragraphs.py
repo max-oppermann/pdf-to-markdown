@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from itertools import islice
 
+from .equations import is_equation
 from .figures import is_image
 from .text_layer import WORD, finish_hyphens, resolve_hyphen
 
@@ -13,7 +14,7 @@ FOOTNOTE_MARK = re.compile(r"<sup>.*?</sup>")
 PICTURE_TEXT = re.compile(
     r"<!-- Start of picture text -->\n(.*?)<!-- End of picture text -->\n?", re.DOTALL
 )
-NOT_PROSE = ("#", "|", "```", "<!--", ">", "![")
+NOT_PROSE = ("#", "|", "```", "<!--", ">", "![", "$$", "[Equation")
 CAPTION_LENGTH = 60
 MAX_BLOCKS_BETWEEN = 4
 
@@ -76,7 +77,8 @@ def join_split_paragraphs(markdown: str) -> str:
         )
         for later in islice(text_blocks, MAX_BLOCKS_BETWEEN + 1):
             between = blocks[later].strip()
-            if between.startswith("#"):
+            # What follows an equation continues the text before it, but stays there.
+            if between.startswith("#") or is_equation(between):
                 later = None
                 break
             if not between.startswith((*NOT_PROSE, "- ")) and is_continuation(between):

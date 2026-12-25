@@ -169,7 +169,8 @@ def find_chapters(
 
 def plain(text: str) -> str:
     """Only the letters and digits, to compare headings despite their markup."""
-    return re.sub(r"[\W_]", "", FOOTNOTE_MARK.sub("", text)).lower()
+    text = re.sub(r"</?sub>", "", FOOTNOTE_MARK.sub("", text))
+    return re.sub(r"[\W_]", "", text).lower()
 
 
 def is_heading(block: str) -> bool:

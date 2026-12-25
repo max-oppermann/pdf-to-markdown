@@ -19,12 +19,13 @@ from pymupdf4llm.ocr import OCRMode
 
 from . import ocr
 from .chapters import Chapter, chapters_markdown, find_chapters, find_endnotes, plain
-from .figures import Figures, is_image, without_images
+from .equations import apply_edits, correct_footers, mark_equations
+from .figures import Figures, find_diagrams, is_image, read_boxes, without_images
 from .glyph_repair import BAD_UNICODE, BASE_FLAGS, expand_ligatures, repair_glyphs
 from .notes import text_taken_for_footers, tidy_footnotes
 from .paragraphs import join_split_paragraphs, tidy_picture_text
 from .printed_contents import printed_outline
-from .text_layer import corrected_text, finish_hyphens
+from .text_layer import corrected_text, finish_hyphens, finish_subscripts
 
 MAX_UNREADABLE_SHARE = 0.1
 OMITTED_PICTURE_PATTERN = re.compile(
@@ -267,6 +268,8 @@ def convert_pdf_pages(
         return tidy_footnotes(markdown)
 
     def extract(document: pymupdf.Document, ocr_mode: OCRMode) -> list[str]:
+        if figures:
+            figures.cutouts.clear()
         forced = ocr_mode == OCRMode.FORCE_DROP_OLD
         with corrected_text(document):
             chunks = pymupdf4llm.to_markdown(
@@ -281,8 +284,17 @@ def convert_pdf_pages(
                 use_ocr=ocr_mode,
                 write_images=False,
             )
-        if figures:
-            figures.add_references(chunks)
+        trusted: set[tuple[str, str]] = set()
+        for page, chunk in zip(document, chunks, strict=True):
+            correct_footers(page, chunk)
+            boxes = read_boxes(chunk)
+            diagrams = find_diagrams(boxes)
+            edits = figures.references(page, boxes, diagrams) if figures else []
+            readable = not forced and page.number not in ocr_pages
+            edits += mark_equations(
+                page, boxes, diagrams, figures, trusted, readable=readable
+            )
+            chunk["text"] = apply_edits(chunk["text"], edits)
         texts = [chunk["text"] for chunk in chunks]
         if not keep_page_headers:
             footers = text_taken_for_footers(document, chunks)
@@ -304,7 +316,7 @@ def convert_pdf_pages(
             if not has_substantive_text("".join(pages)):
                 pages = extract(document, OCRMode.FORCE_DROP_OLD)
 
-    return [finish_hyphens(expand_ligatures(page)) for page in pages]
+    return [finish_subscripts(finish_hyphens(expand_ligatures(page))) for page in pages]
 
 
 def warn_about_unreadable(markdown: str) -> None:
