@@ -42,6 +42,32 @@ def drawn_shapes(page: pymupdf.Page) -> list[pymupdf.Rect]:
     return [shape + (-0.5, -0.5, 0.5, 0.5) for shape in shapes]
 
 
+def drawn_slashes(page: pymupdf.Page) -> list[pymupdf.Rect]:
+    """Slanted bars that could be a "/" which was drawn instead of written.
+
+    Whether one really is a slash depends on the text around it.
+    """
+    slashes = []
+    for drawing in page.get_drawings():
+        area = drawing["rect"]
+        if drawing["type"] != "f" or not 0.2 < area.width / (area.height or 1) < 0.6:
+            continue
+        points = []
+        for kind, *values in drawing["items"]:
+            if kind == "l":
+                points += values
+            elif kind == "qu":
+                points += [values[0].ul, values[0].ur, values[0].lr, values[0].ll]
+            else:
+                break  # a curve or an upright box
+        else:
+            top = [p.x for p in points if p.y < area.y0 + 0.1 * area.height]
+            bottom = [p.x for p in points if p.y > area.y1 - 0.1 * area.height]
+            if len(top) + len(bottom) == len(points) and min(top) > max(bottom):
+                slashes.append(area)
+    return slashes
+
+
 def text_lines(page: pymupdf.Page) -> list[pymupdf.Rect]:
     blocks = page.get_text("dict", flags=pymupdf.TEXT_PRESERVE_LIGATURES)["blocks"]
     return [

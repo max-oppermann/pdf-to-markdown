@@ -10,6 +10,12 @@ in ways that can no longer be repaired in the finished Markdown:
 - Every hyphen at the end of a line is dropped, also in "Rechts- und Amtshilfe".
 - Invisible white copies of note numbers appear in the text.
 - A space that the next letter is printed over looks like a gap: "Ent wicklung".
+- A slash that is drawn as a shape is no text at all: "km/hour" becomes "km hour".
+- An operator that forms a line of its own, such as "=", is moved out of its line.
+- Letters that come from another part of the file than the line they stand in, such as
+  the "x" and "y" in "for all x and y", end up behind the text that follows them.
+- A coloured bar next to a heading counts as highlighting, which cuts its number in two.
+- Program code only keeps its lines if the PDF says that its font is monospaced.
 - Subscripts are not marked, and after an index that is set below an exponent, the rest
   of the line counts as superscript and loses its spaces.
 """
@@ -18,11 +24,15 @@ from __future__ import annotations
 
 import contextlib
 import re
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Iterator
+from functools import cache
 from unittest import mock
 
 import pymupdf
+
+from .shapes import drawn_slashes
 
 SOFT_HYPHEN = "\N{SOFT HYPHEN}"
 # Stands for a hyphen that must survive the joining of lines, until finish_hyphens().
@@ -35,9 +45,16 @@ CONJUNCTIONS = {"und", "oder", "bzw", "sowie", "and", "or"}
 WORD = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
 LAST_WORD = re.compile(r"([^\W_]+(?:-[^\W_]+)*)-$")
 NOTE_NUMBER = re.compile(r"\s*\d{1,4}\s*")
+BULLETS = {*"•▪●◦‣·■□–—-"}
+EXPONENT = re.compile(r"\s*[-−–+]?[^\W_]{0,4}\s*")
 FIRST_WORD = re.compile(r"[^\W_]+(?:-[^\W_]+)*")
-UNDERLINE = pymupdf.mupdf.FZ_STEXT_UNDERLINE
+# Neither has an equivalent in plain Markdown.
+DECORATION = pymupdf.mupdf.FZ_STEXT_UNDERLINE | pymupdf.mupdf.FZ_STEXT_HIGHLIGHT
 SUPERSCRIPT = pymupdf.TEXT_FONT_SUPERSCRIPT
+# "Monotype" is a manufacturer, not a style.
+CODE_FONT = re.compile(
+    r"courier|mono(?!type)|consol|typewriter|menlo|inconsolata|cmtt", re.IGNORECASE
+)
 
 
 def line_text(line: dict) -> str:
@@ -85,6 +102,15 @@ def resolve_hyphen(text: str, following: str, words: Counter[str]) -> str:
     if new_capital or words[f"{start}-{end}".lower()] > joined:
         return text[:-1] + KEPT_HYPHEN + "-"  # "al-Qaeda", "case-law"
     return text
+
+
+def resolve_line_end(text: str, following: str) -> str:
+    """Join two lines. A hyphen left by clean_hyphens() only splits its word."""
+    if text.endswith(KEPT_HYPHEN + "-"):
+        return text[:-1] + following
+    if text.endswith("-") and following[:1].islower():
+        return text[:-1] + following
+    return f"{text} {following}".strip()
 
 
 def finish_hyphens(markdown: str) -> str:
@@ -138,10 +164,42 @@ def drop_overprinted_spaces(blocks: list[dict], raw_blocks: list[dict]) -> None:
                     c for c in raw_span["chars"] if id(c) not in hidden
                 ]
                 span["text"] = "".join(c["c"] for c in raw_span["chars"])
-    for line in text_lines(blocks):
-        line["spans"] = [span for span in line["spans"] if span["text"]]
-    for line in text_lines(raw_blocks):
-        line["spans"] = [span for span in line["spans"] if span["chars"]]
+
+
+def align_flat_lines(blocks: list[dict]) -> None:
+    """Give an operator that forms a line of its own the height of the line it is in.
+
+    The area of a letter is what is printed of it, so that of a "=" is only as high as
+    its two strokes. pymupdf4llm goes by the height when it puts a line together, and
+    would move the "=" out of its line.
+    """
+    lines = [
+        line for line in text_lines(blocks) if line["spans"] and is_horizontal(line)
+    ]
+    for line in lines:
+        first, box = line["spans"][0], line["bbox"]
+        size = first["size"]
+        if box[3] - box[1] >= 0.6 * size:
+            continue
+        beside = [
+            other
+            for other in lines
+            if other["bbox"][3] - other["bbox"][1] >= 0.6 * size
+            and any(
+                abs(span["origin"][1] - first["origin"][1]) < 0.15 * size
+                for span in other["spans"]
+            )
+            and other["bbox"][0] - box[2] < 3 * size
+            and box[0] - other["bbox"][2] < 3 * size
+        ]
+        # A bullet starts a list item, which pymupdf4llm recognises by itself.
+        starts = not any(other["bbox"][0] < box[0] for other in beside)
+        if starts and line_text(line).strip() in BULLETS:
+            continue
+        if beside:
+            top = min(other["bbox"][1] for other in beside)
+            bottom = max(other["bbox"][3] for other in beside)
+            line["bbox"] = (box[0], top, box[2], bottom)
 
 
 def drop_curved_text(blocks: list[dict]) -> None:
@@ -150,6 +208,147 @@ def drop_curved_text(blocks: list[dict]) -> None:
         slant = min(abs(line["dir"][0]), abs(line["dir"][1]))
         if slant > 0.05 and len(line_text(line).strip()) <= 3:
             line["spans"] = []
+
+
+def write_slashes(
+    blocks: list[dict], raw_blocks: list[dict], slashes: list[pymupdf.Rect]
+) -> None:
+    """Put slashes that are only drawn into the text. Corrects both forms of it."""
+    spans = [
+        (span, raw_span)
+        for block, raw_block in zip(blocks, raw_blocks, strict=True)
+        for line, raw_line in zip(
+            block.get("lines", []), raw_block.get("lines", []), strict=True
+        )
+        if slashes and is_horizontal(line)
+        for span, raw_span in zip(line["spans"], raw_line["spans"], strict=True)
+    ]
+    changed: set[int] = set()
+    for slash in slashes:
+        middle, reach = (slash.x0 + slash.x1) / 2, 0.4 * slash.height
+        # Letters beside it, on a line that a slash of this size would stand on
+        near = [
+            (char, raw_span)
+            for _, raw_span in spans
+            for char in raw_span["chars"]
+            if is_slash_in_line(slash, char["origin"][1], raw_span["size"])
+            and slash.x0 - reach < char["bbox"][2]
+            and char["bbox"][0] < slash.x1 + reach
+        ]
+        letters = [place for place in near if not place[0]["c"].isspace()]
+        before = [place for place in letters if center(place[0]) < middle]
+        after = [place for place in letters if center(place[0]) > middle]
+        if not after:
+            continue  # in this place, it could be anything
+        # The gap that the slash leaves in the text looks like a space.
+        for char, raw_span in near:
+            if char["c"].isspace() and slash.x0 - 1 < center(char) < slash.x1 + 1:
+                raw_span["chars"].remove(char)
+                changed.add(id(raw_span))
+        if before:
+            char, raw_span = max(before, key=lambda place: center(place[0]))
+            index = raw_span["chars"].index(char) + 1
+        else:  # there may be an exponent or a bracket of another size before it
+            char, raw_span = min(after, key=lambda place: center(place[0]))
+            index = raw_span["chars"].index(char)
+        box = (slash.x0, char["bbox"][1], slash.x1, char["bbox"][3])
+        new = {"c": "/", "bbox": box, "origin": (slash.x0, char["origin"][1])}
+        raw_span["chars"].insert(index, new)
+        changed.add(id(raw_span))
+    for span, raw_span in spans:
+        if id(raw_span) in changed:
+            update_span(span, raw_span)
+
+
+def is_slash_in_line(slash: pymupdf.Rect, base: float, size: float) -> bool:
+    """Whether a shape has the height and position of a slash in a line of text."""
+    return (
+        0.8 * size < slash.height < 1.4 * size
+        and 0.1 * size < slash.y1 - base < 0.5 * size
+    )
+
+
+def update_span(span: dict, raw_span: dict) -> None:
+    """Make a span consist of the letters that its raw form has now."""
+    chars = raw_span["chars"]
+    span["text"] = "".join(char["c"] for char in chars)
+    if chars:
+        x0, x1 = chars[0]["bbox"][0], chars[-1]["bbox"][2]
+        span["bbox"] = (x0, span["bbox"][1], x1, span["bbox"][3])
+        span["origin"] = chars[0]["origin"]
+
+
+def use_letter_origins(blocks: list[dict], raw_blocks: list[dict]) -> None:
+    """Let a span stand where its first letter stands, not a space in front of it.
+
+    The space before an index is still on the line, which makes the index look so too.
+    """
+    for line, raw_line in zip(text_lines(blocks), text_lines(raw_blocks), strict=True):
+        for span, raw_span in zip(line["spans"], raw_line["spans"], strict=True):
+            for char in raw_span["chars"]:
+                if not char["c"].isspace():
+                    span["origin"] = char["origin"]
+                    break
+
+
+def open_gaps(blocks: list[dict], raw_blocks: list[dict]) -> None:
+    """Split a line at each gap in which a letter of another line is printed.
+
+    The spans of a line are put in order later, but a letter cannot get into a span.
+    """
+    lines = [
+        (line, raw_line, line["spans"][0]["origin"][1], line["spans"][0]["size"])
+        for line, raw_line in zip(
+            text_lines(blocks), text_lines(raw_blocks), strict=True
+        )
+        if line["spans"] and is_horizontal(line)
+    ]
+    for line, raw_line, base, size in lines:
+        x0, _, x1, _ = line["bbox"]
+        centers = [
+            center(char)
+            for other, raw_other, other_base, _ in lines
+            if other is not line
+            and abs(other_base - base) < 0.6 * size
+            and other["bbox"][0] < x1
+            and other["bbox"][2] > x0
+            for span in raw_other["spans"]
+            for char in span["chars"]
+            if not char["c"].isspace()
+        ]
+        if not centers:
+            continue
+        spans, raw_spans = [], []
+        found: list[tuple[dict, dict, bool, list[dict]]] = []
+        end = x0  # of the last letter
+        for span, raw_span in zip(line["spans"], raw_line["spans"], strict=True):
+            first = True
+            for char in raw_span["chars"]:
+                left, _, right, _ = char["bbox"]
+                if char["c"].isspace() and any(left < x < right for x in centers):
+                    continue
+                apart = not char["c"].isspace() and any(end < x < left for x in centers)
+                if apart and found:  # the gap may have more than one space
+                    while found[-1][3] and found[-1][3][-1]["c"].isspace():
+                        found[-1][3].pop()
+                if apart or first:
+                    found.append((span, raw_span, apart, []))
+                    first = False
+                found[-1][3].append(char)
+                if not char["c"].isspace():
+                    end = right
+        for span, raw_span, apart, chars in found:
+            if chars:
+                spans.append(cut_span(span, chars)[0] | {"apart": apart})
+                raw_spans.append(raw_span | {"chars": chars})
+        line["spans"], raw_line["spans"] = spans, raw_spans
+
+
+def drop_empty_spans(blocks: list[dict], raw_blocks: list[dict]) -> None:
+    for line in text_lines(blocks):
+        line["spans"] = [span for span in line["spans"] if span["text"]]
+    for line in text_lines(raw_blocks):
+        line["spans"] = [span for span in line["spans"] if span["chars"]]
 
 
 # --- Note numbers -----------------------------------------------------------------
@@ -309,6 +508,53 @@ def clear_false_superscripts(blocks: list[dict]) -> None:
                 span["flags"] &= ~SUPERSCRIPT
 
 
+def mark_superscripts(blocks: list[dict]) -> None:
+    """Mark a sign or letter that starts an exponent, as in "10^-3" or "2^r".
+
+    MuPDF only does so if the exponent follows its base within the same line.
+    """
+    spans = [
+        span
+        for line in text_lines(blocks)
+        if is_horizontal(line)
+        for span in line["spans"]
+        if span["text"].strip()
+    ]
+
+    spans.sort(key=lambda span: span["bbox"][2])
+    ends = [span["bbox"][2] for span in spans]
+
+    def before(span: dict) -> list[dict]:
+        """The spans that end where this one starts, on about the same level."""
+        x, y, size = span["bbox"][0], span["origin"][1], span["size"]
+        near = spans[
+            bisect_right(ends, x - 0.5 * size) : bisect_left(ends, x + 0.3 * size)
+        ]
+        return [
+            other
+            for other in near
+            if abs(other["origin"][1] - y) < size and other["text"][-1:].strip()
+        ]
+
+    def is_exponent(span: dict, base: dict) -> bool:
+        rise = base["origin"][1] - span["origin"][1]
+        return (
+            1.15 * span["size"] < base["size"] < 2.2 * span["size"]
+            and 0.2 * base["size"] < rise < 0.7 * base["size"]
+        )
+
+    for span in spans:
+        if not EXPONENT.fullmatch(span["text"]) or span["flags"] & SUPERSCRIPT:
+            continue
+        for other in before(span):
+            bases = [other]
+            if abs(other["size"] - span["size"]) < 0.1:  # an index stands between
+                bases = before(other)
+            if any(is_exponent(span, base) for base in bases):
+                span["flags"] |= SUPERSCRIPT
+                break
+
+
 def mark_subscripts(blocks: list[dict]) -> None:
     """Mark small text that stands a little below the letter in front of it."""
     spans = [
@@ -350,24 +596,38 @@ def mark_subscripts(blocks: list[dict]) -> None:
 def finish_subscripts(markdown: str) -> str:
     markdown = re.sub(rf"{SUBSCRIPT_END}\s*{SUBSCRIPT_START}", " ", markdown)
     markdown = re.sub(rf" +([*_]*){SUBSCRIPT_START}", rf"\1{SUBSCRIPT_START}", markdown)
+    # An exponent in two fonts, such as a sign and a number
+    markdown = re.sub(r"(<sup>[-−–+])</sup>\s*<sup>", r"\1", markdown)
     return markdown.replace(SUBSCRIPT_START, "<sub>").replace(SUBSCRIPT_END, "</sub>")
+
+
+# --- Code ------------------------------------------------------------------------
+
+
+def mark_code(blocks: list[dict]) -> None:
+    """Mark fonts for program code by their name, as not every PDF declares them."""
+    for line in text_lines(blocks):
+        for span in line["spans"]:
+            if CODE_FONT.search(span["font"]):
+                span["flags"] |= pymupdf.TEXT_FONT_MONOSPACED
 
 
 # --- Spans ------------------------------------------------------------------------
 
 
 def merge_spans(blocks: list[dict]) -> None:
-    """Join spans that differ only in underlining, which mostly marks links.
+    """Join spans that differ only in underlining or highlighting.
 
     Joining them in their given order also keeps the letters of a ligature together.
     """
     for line in text_lines(blocks):
         merged: list[dict] = []
         for span in line["spans"]:
-            span["char_flags"] &= ~UNDERLINE
+            span["char_flags"] &= ~DECORATION
             previous = merged[-1] if merged else None
             if (
                 previous
+                and not span.get("apart")
                 and all(
                     previous[key] == span[key]
                     for key in ("font", "flags", "char_flags")
@@ -390,15 +650,25 @@ def merge_spans(blocks: list[dict]) -> None:
 
 
 def clean_blocks(
-    blocks: list[dict], raw_blocks: list[dict], words: Counter[str]
+    blocks: list[dict],
+    raw_blocks: list[dict],
+    words: Counter[str],
+    slashes: list[pymupdf.Rect],
 ) -> None:
     drop_overprinted_spaces(blocks, raw_blocks)
+    write_slashes(blocks, raw_blocks, slashes)
+    drop_empty_spans(blocks, raw_blocks)
+    open_gaps(blocks, raw_blocks)
+    use_letter_origins(blocks, raw_blocks)
     mark_numbers_in_lines(blocks)
     place_note_numbers(blocks, raw_blocks)
     drop_white_numbers(blocks)
     drop_curved_text(blocks)
     remove_empty_lines(blocks)
+    mark_code(blocks)
+    align_flat_lines(blocks)
     clear_false_superscripts(blocks)
+    mark_superscripts(blocks)
     mark_subscripts(blocks)
     merge_spans(blocks)
     clean_hyphens(blocks, words)
@@ -409,10 +679,14 @@ def corrected_text(document: pymupdf.Document) -> Iterator[None]:
     """Let pymupdf4llm see corrected text while this context is active."""
     words = count_words(document)
     extract = pymupdf.TextPage.extractDICT
+    slashes = cache(lambda number: drawn_slashes(document[number]))
 
     def extract_corrected(textpage, *args, **kwargs) -> dict:
         page = extract(textpage, *args, **kwargs)
-        clean_blocks(page["blocks"], textpage.extractRAWDICT()["blocks"], words)
+        raw_blocks = textpage.extractRAWDICT()["blocks"]
+        number = getattr(getattr(textpage, "parent", None), "number", None)
+        found = [] if number is None else slashes(number)
+        clean_blocks(page["blocks"], raw_blocks, words, found)
         return page
 
     with mock.patch.object(pymupdf.TextPage, "extractDICT", extract_corrected):

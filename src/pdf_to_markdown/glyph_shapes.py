@@ -64,6 +64,27 @@ def similarity(shape: np.ndarray, character: str) -> float:
     return max((float((shape * r).sum()) for r in references(character)), default=0)
 
 
+def is_disc(page: pymupdf.Page, char: dict, size: float) -> bool:
+    """Whether a character is drawn as a small filled circle, which no letter is."""
+    x0, y0, x1, y1 = char["bbox"]
+    base = char["origin"][1]
+    clip = pymupdf.Rect(x0, max(y0, base - size), x1, min(y1, base + 0.3 * size))
+    pixmap = page.get_pixmap(
+        clip=clip,
+        matrix=pymupdf.Matrix(100 / size, 100 / size),
+        colorspace=pymupdf.csGRAY,
+        alpha=False,
+    )
+    ink = np.frombuffer(pixmap.samples, np.uint8).reshape(pixmap.height, -1) < 128
+    rows, columns = np.where(ink)
+    if not len(rows):
+        return False
+    height = rows.max() - rows.min() + 1
+    width = columns.max() - columns.min() + 1
+    filled = len(rows) / (height * width)  # of a circle in its square: 0.785
+    return 8 <= height <= 60 and abs(height - width) <= 3 and 0.72 < filled < 0.84
+
+
 def looks_right(page: pymupdf.Page, char: dict, size: float) -> bool:
     """Whether a letter, digit or relation sign has roughly the shape it should have."""
     character = char["c"]

@@ -14,7 +14,7 @@ import hashlib
 import math
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 
@@ -29,14 +29,17 @@ SCALE = 3  # pixels per point, which is 216 dpi
 MAX_PIXELS = 1600  # of the longer side, when a picture is stored in a higher resolution
 MAX_GROWTH = 1.6
 LABEL_DISTANCE = 80
+LEVEL = 15  # how far a caption beside a figure may stick out above or below it
 FORMULA_DISTANCE = 30
 MIN_FORMULA_HEIGHT = 50
 
+# The number is not matched in lower case, or "Figures" would be figure "s".
 LABEL = re.compile(
-    r"(Figure|Fig\.|Table|Map|Chart|Abbildung|Abb\.|Tabelle|Tab\.|Schaubild|Karte)\s*"
-    r"((?:[A-Z]|[IVX]+|\d+)(?:[.–-]\d+)*)\b",
-    re.IGNORECASE,
+    r"((?i:Figure|Fig\.|Table|Map|Chart|Abbildung|Abb\.|Tabelle|Tab\.|Schaubild|Karte))"
+    r"\s*((?:[A-Z]|[IVX]+|\d+)(?:[.–-]\d+)*)\b"
 )
+# "Table 1.2 shows that ..." or "Figure 3.1(a) shows ..." starts a paragraph.
+SENTENCE = re.compile(r"(\([a-z]\))?[\s.:]*[a-z]")
 REFERENCE = re.compile(r"^!\[(?!Equation)[^\]\n]*\]\([^)\n]*\)$", re.MULTILINE)
 
 
@@ -142,10 +145,16 @@ def plain_text(markdown: str) -> str:
 
 
 def distance_to(box: pymupdf.Rect, caption: pymupdf.Rect) -> float:
-    """How far a caption stands above or below a box, or infinity if beside it."""
-    if min(caption.x1, box.x1) <= max(caption.x0, box.x0):
-        return math.inf
-    return max(caption.y0 - box.y1, box.y0 - caption.y1, 0)
+    """How far a caption stands from a box, or infinity if it is not next to it."""
+    if min(caption.x1, box.x1) > max(caption.x0, box.x0):
+        above_or_below = max(caption.y0 - box.y1, box.y0 - caption.y1, 0)
+        if above_or_below or caption.x0 > box.x0 and caption.x1 < box.x1:
+            return above_or_below
+    # Some books print the captions in the margin, level with the figure.
+    if box.y0 - LEVEL <= caption.y0 and caption.y1 <= box.y1 + LEVEL:
+        # A narrow figure may stand far from the margin, but on the same level.
+        return max(caption.x0 - box.x1, box.x0 - caption.x1, 0) / 2
+    return math.inf
 
 
 def find_labels(boxes: list[Box]) -> list[tuple[pymupdf.Rect, str]]:
@@ -153,9 +162,8 @@ def find_labels(boxes: list[Box]) -> list[tuple[pymupdf.Rect, str]]:
     labels = []
     for box in boxes:
         match = LABEL.match(box.text)
-        # "Table 1.2 shows that ..." starts a paragraph, not a caption.
-        if match and not (
-            box.kind == "text" and box.text[match.end() :].lstrip(" .:")[:1].islower()
+        if match and (
+            box.kind != "text" or box.bold or not SENTENCE.match(box.text, match.end())
         ):
             labels.append((box.area, f"{match[1].capitalize()} {match[2]}"))
     return labels
@@ -211,6 +219,7 @@ class Box:
     text: str
     start: int  # of the text on the page
     stop: int
+    bold: bool = False  # at the start
 
 
 def read_boxes(chunk: dict) -> list[Box]:
@@ -221,6 +230,7 @@ def read_boxes(chunk: dict) -> list[Box]:
             pymupdf.Rect(box["bbox"]),
             plain_text(chunk["text"][slice(*box["pos"])]),
             *box["pos"],
+            chunk["text"].startswith("**", box["pos"][0]),
         )
         for number, box in enumerate(chunk["page_boxes"])
     ]
@@ -243,6 +253,63 @@ def find_diagrams(boxes: list[Box]) -> set[int]:
     }
 
 
+def demote_headings(boxes: list[Box], text: str) -> list[tuple[int, int, str]]:
+    """Edits that make a caption or line of code a paragraph, not a heading."""
+    return [
+        (box.start, box.start + len(marks[0]), "")
+        for box in boxes
+        if box.kind in ("section-header", "title")
+        and (LABEL.match(box.text) or re.fullmatch(r"`[^`]+`", box.text))
+        and (marks := re.compile(r"#+ +").match(text, box.start))
+    ]
+
+
+def restore_captions(
+    page: pymupdf.Page, boxes: list[Box], chunk: dict
+) -> list[tuple[int, int, str]]:
+    """Edits that write captions which were left out as page footers."""
+    edits = []
+    for box in boxes:
+        text = " ".join(page.get_textbox(box.area).split())
+        if box.kind == "page-footer" and (label := LABEL.match(text)):
+            box.kind = chunk["page_boxes"][box.number]["class"] = "caption"
+            box.text = text
+            caption = f"**{label[0]}**{text[label.end() :]}"
+            edits.append((box.start, box.start, f"{caption}\n\n"))
+    return edits
+
+
+def find_missed_figures(
+    page: pymupdf.Page, boxes: list[Box], found: list[Box], *, ocr: bool
+) -> list[Box]:
+    """Image files next to a caption where layout analysis saw no figure at all.
+
+    If the text of the page comes from OCR, it can be the text in the image.
+    """
+    names = match_labels([box.area for box in found], find_labels(boxes))
+    captions = [
+        box
+        for box in boxes
+        if any(
+            box.area == area and label not in names
+            for area, label in find_labels([box])
+        )
+    ]
+    missed = []
+    for area, _ in stored_images(page):
+        if area.get_area() < MIN_AREA or any(
+            (area & box.area).get_area() > 0.2 * area.get_area()
+            for box in (found if ocr else boxes)
+            if box not in captions
+        ):
+            continue
+        near = min(captions, key=lambda c: distance_to(area, c.area), default=None)
+        if near and distance_to(area, near.area) < LABEL_DISTANCE:
+            missed.append(Box(len(boxes), "picture", area, "", near.start, near.start))
+            captions.remove(near)
+    return missed
+
+
 # --- The images of a document -----------------------------------------------------
 
 
@@ -252,6 +319,7 @@ class Cutout:
     area: pymupdf.Rect
     scale: float
     whole_page: bool
+    hidden: list[pymupdf.Rect] = field(default_factory=list)  # captions inside it
 
 
 class Figures:
@@ -268,7 +336,7 @@ class Figures:
         self.cutouts: dict[str, Cutout] = {}
 
     def references(
-        self, page: pymupdf.Page, boxes: list[Box], diagrams: set[int]
+        self, page: pymupdf.Page, boxes: list[Box], diagrams: set[int], *, ocr: bool
     ) -> list[tuple[int, int, str]]:
         """References to the figures of a page, and where in its text they belong."""
         captions = [(box.area, box.text) for box in boxes if box.kind == "caption"]
@@ -295,12 +363,20 @@ class Figures:
             alt = f"Scanned page {page.number + 1}"
             reference = self._refer(cutout, "whole page", alt)
             return [(position, position, f"{reference}\n\n")]
+        found += find_missed_figures(page, boxes, found, ocr=ocr)
         edits = []
+        labels = [area for area, _ in find_labels(boxes)]
         names = match_labels([box.area for box in found], find_labels(boxes))
         for box, name in zip(found, names, strict=True):
             label = name or ("Table" if box.kind == "table" else "Picture")
             area, scale = fit(page, box.area, captions, paragraphs)
-            cutout = Cutout(page.number, area, scale, whole_page=False)
+            # An image file can reach under the caption beside it.
+            hidden = [
+                (caption + (-2, -7, 2, 2)) & area
+                for caption in labels
+                if caption.intersects(area) and caption not in area
+            ]
+            cutout = Cutout(page.number, area, scale, False, hidden)
             reference = self._refer(cutout, label, label)
             edits.append((box.start, box.start, f"{reference}\n\n"))
         return edits
@@ -342,9 +418,12 @@ class Figures:
         with pymupdf.open(self.pdf_path) as document:
             for name, cutout in used.items():
                 matrix = pymupdf.Matrix(cutout.scale, cutout.scale)
-                document[cutout.page].get_pixmap(
+                pixmap = document[cutout.page].get_pixmap(
                     matrix=matrix, clip=cutout.area, alpha=False
-                ).save(folder / name)
+                )
+                for area in cutout.hidden:
+                    pixmap.set_rect((area * matrix).irect & pixmap.irect, (255,) * 3)
+                pixmap.save(folder / name)
         equations = sum(markdown.count(f"![Equation{end}") for end in ("]", " ("))
         print(f"Images: {len(used)} in {folder}")
         if equations:

@@ -20,7 +20,15 @@ from pymupdf4llm.ocr import OCRMode
 from . import ocr
 from .chapters import Chapter, chapters_markdown, find_chapters, find_endnotes, plain
 from .equations import apply_edits, correct_footers, mark_equations
-from .figures import Figures, find_diagrams, is_image, read_boxes, without_images
+from .figures import (
+    Figures,
+    demote_headings,
+    find_diagrams,
+    is_image,
+    read_boxes,
+    restore_captions,
+    without_images,
+)
 from .glyph_repair import BAD_UNICODE, BASE_FLAGS, expand_ligatures, repair_glyphs
 from .notes import text_taken_for_footers, tidy_footnotes
 from .paragraphs import join_split_paragraphs, tidy_picture_text
@@ -288,11 +296,20 @@ def convert_pdf_pages(
         for page, chunk in zip(document, chunks, strict=True):
             correct_footers(page, chunk)
             boxes = read_boxes(chunk)
+            edits = [] if keep_page_headers else restore_captions(page, boxes, chunk)
             diagrams = find_diagrams(boxes)
-            edits = figures.references(page, boxes, diagrams) if figures else []
             readable = not forced and page.number not in ocr_pages
+            if figures:
+                edits += figures.references(page, boxes, diagrams, ocr=not readable)
+            edits += demote_headings(boxes, chunk["text"])
             edits += mark_equations(
-                page, boxes, diagrams, figures, trusted, readable=readable
+                page,
+                boxes,
+                diagrams,
+                figures,
+                trusted,
+                chunk["text"],
+                readable=readable,
             )
             chunk["text"] = apply_edits(chunk["text"], edits)
         texts = [chunk["text"] for chunk in chunks]

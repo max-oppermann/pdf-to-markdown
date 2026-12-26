@@ -7,7 +7,7 @@ from collections import Counter
 from itertools import islice
 
 from .equations import is_equation
-from .figures import is_image
+from .figures import LABEL, is_image
 from .text_layer import WORD, finish_hyphens, resolve_hyphen
 
 FOOTNOTE_MARK = re.compile(r"<sup>.*?</sup>")
@@ -42,8 +42,15 @@ def tidy_picture_text(markdown: str, *, ocr: bool) -> str:
     return PICTURE_TEXT.sub(tidy, markdown)
 
 
+def is_caption(block: str) -> bool:
+    """Whether a paragraph starts with a label in bold, as in "**Figure 1.3** Title"."""
+    return block.startswith("**") and bool(LABEL.match(block.lstrip("*")))
+
+
 def is_unfinished(block: str) -> bool:
     """A paragraph or list item that stops in the middle of a sentence."""
+    if is_caption(block):  # which often has no period
+        return False
     if block.startswith(NOT_PROSE) or block.startswith("[Text in figure"):
         return False
     text = FOOTNOTE_MARK.sub("", block).rstrip("*_ ")

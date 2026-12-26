@@ -25,12 +25,16 @@ from typing import NamedTuple
 
 import pymupdf
 
+from .glyph_shapes import is_disc
 from .ocr import read_text
 
 BAD_UNICODE = "\N{REPLACEMENT CHARACTER}"
 OCR_DPI = 300
 ENOUGH_VOTES = 7
 MIN_VOTE_SHARE = 2 / 3
+# A font with more letters than this is for text. In others, a letter can be a symbol.
+MAX_LETTERS_OF_SYMBOL_FONT = 5
+DISC_SAMPLES = 3
 # A single glyph that stands for several letters is always a typographic ligature.
 LIGATURES = {
     *("ff", "fi", "fl", "ffi", "ffl", "ft", "fft", "fb", "ffb", "fh", "ffh"),
@@ -503,6 +507,47 @@ def contradicted_maps(
     return found
 
 
+def mislabeled_discs(
+    document: pymupdf.Document, fonts: dict[str, list[Font]]
+) -> dict[int, dict[int, str]]:
+    """Codes that the PDF calls a letter, but that are drawn as a dot, by font.
+
+    Some fonts for mathematics name their glyphs as they like, so that the dot in
+    "2 • 10" comes out as "i". Only the shape gives that away.
+    """
+    places: dict[str, dict[str, list[tuple[int, dict, float]]]] = defaultdict(dict)
+    for page in document:
+        for block in page.get_text("rawdict", flags=BASE_FLAGS)["blocks"]:
+            for line in block.get("lines", []):
+                for span in line["spans"]:
+                    letters = places[font_id(span["font"])]
+                    if len(letters) > MAX_LETTERS_OF_SYMBOL_FONT:
+                        continue
+                    for char in span["chars"]:
+                        if char["c"].isalpha():
+                            found = letters.setdefault(char["c"], [])
+                            if len(found) < DISC_SAMPLES:
+                                found.append((page.number, char, span["size"]))
+    repairs: dict[int, dict[int, str]] = defaultdict(dict)
+    for name, letters in places.items():
+        if len(letters) > MAX_LETTERS_OF_SYMBOL_FONT:
+            continue
+        for letter, samples in letters.items():
+            if not all(is_disc(document[n], char, size) for n, char, size in samples):
+                continue
+            for font in find_fonts(fonts, name):
+                names = differences(document, font.xref)
+                codes = {code for code, text in font.mapping.items() if text == letter}
+                if not codes:
+                    codes = {
+                        c for c, n in names.items() if glyph_name_text(n) == letter
+                    }
+                if not codes and len(letter.encode("utf-8")) == 1:
+                    codes = {ord(letter)} - set(names)
+                repairs[font.xref] |= dict.fromkeys(codes, "•")
+    return repairs
+
+
 def correct_contradicted_maps(
     document: pymupdf.Document,
 ) -> tuple[pymupdf.Document, dict[GlyphKey, str]]:
@@ -510,9 +555,11 @@ def correct_contradicted_maps(
     pymupdf.TOOLS.set_subset_fontnames(True)
     try:
         fonts = load_fonts(document)
+        repairs = contradicted_maps(document, fonts)
+        for xref, dots in mislabeled_discs(document, fonts).items():
+            repairs[xref] = repairs.get(xref, {}) | dots
     finally:
         pymupdf.TOOLS.set_subset_fontnames(prefixes_were_on)
-    repairs = contradicted_maps(document, fonts)
     if not repairs:
         return document, {}
     try:

@@ -19,7 +19,8 @@ import pymupdf
 
 from .figures import Box, Figures
 from .glyph_shapes import looks_right
-from .shapes import drawn_shapes, is_scan
+from .shapes import drawn_shapes, drawn_slashes, is_scan
+from .text_layer import is_slash_in_line, resolve_line_end
 
 SYMBOLS = {
     **{character: character for character in "0123456789+=<>()[]/,.;:!?|'"},
@@ -65,6 +66,15 @@ ACCENTS = {
     "ˉ": r"\bar", "˙": r"\dot", "¨": r"\ddot", "\N{COMBINING LONG SOLIDUS OVERLAY}": r"\not",
 }  # fmt: skip
 NEGATED = {"=": r"\ne", r"\in": r"\notin", r"\equiv": r"\not\equiv"}
+# Large brackets can consist of a top, a middle and a bottom. These are the middles, also
+# by the codes that the Symbol font has for them.
+BRACKET_MIDDLES = {
+    **dict.fromkeys("⎜\uf8ec", "("), **dict.fromkeys("⎟\uf8f7", ")"),
+    **dict.fromkeys("⎢\uf8ef", "["), **dict.fromkeys("⎥\uf8fa", "]"),
+    **dict.fromkeys("⎨\uf8f2", r"\{"), **dict.fromkeys("⎬\uf8fd", r"\}"),
+}  # fmt: skip
+BRACKET_ENDS = {*"⎛⎝⎞⎠⎡⎣⎤⎦⎧⎩⎫⎭", *map(chr, (0xF8EB, 0xF8ED, 0xF8F6, 0xF8F8, 0xF8EE))}
+BRACKET_ENDS |= set(map(chr, (0xF8F0, 0xF8F9, 0xF8FB, 0xF8F1, 0xF8F3, 0xF8FC, 0xF8FE)))
 BIG_OPERATORS = {r"\sum", r"\prod", r"\int", r"\bigcup", r"\bigcap"}
 LARGE = {*"()[]/|", r"\{", r"\}", r"\langle", r"\rangle"}
 OPERATOR_NAMES = {
@@ -80,6 +90,7 @@ SYMBOL_FONTS = re.compile(r"SYMBOL|MATH.?PI|GREEK|WINGDING|DINGBAT", re.IGNORECA
 FRAKTUR_FONTS = re.compile(r"EUFM|FRAKTUR", re.IGNORECASE)
 TAG = re.compile(r"\(([A-Z]{0,2}\.?\d+(?:[.–-]\d+)*[a-z]?'?)\)")
 EQUATION = re.compile(r"\$\$|\[Equation|!\[Equation")
+PICTURE_MARKS = re.compile(r"<!-- (?:Start|End) of picture text -->(?:<br>)?")
 NOT_TEXT = ("formula", "picture", "table", "page-footer", "page-header")
 RELATION = re.compile(r"[=<>≤≥≡≈∈⊂⊆≫≪≻≽]")
 
@@ -148,7 +159,7 @@ def read_items(
 
     Trusted are the characters of each font that were already found to look right.
     """
-    items = []
+    items: list[Item] = []
     wide = area + (-4, -3, 4, 3)
     # Extracted text cuts off long font names, where the end is what matters.
     names = [font[3].split("+")[-1] for font in page.get_fonts()]
@@ -166,6 +177,14 @@ def read_items(
                         continue
                     if abs(line["dir"][1]) > 0.01:
                         raise Unclear("rotated text")
+                    if character in BRACKET_ENDS:
+                        continue
+                    if latex := BRACKET_MIDDLES.get(character):
+                        # The middle can be drawn several times, one above the other.
+                        if not any(i.latex == latex and i.x0 == x0 for i in items):
+                            size = span["size"]
+                            items.append(Item(latex, x0, x1, base, size, floats=True))
+                        continue
                     name = font or span["font"]
                     if (name, character) not in trusted:
                         if not looks_right(page, char, span["size"]):
@@ -190,6 +209,27 @@ def read_items(
                     large = latex in LARGE | BIG_OPERATORS
                     items.append(Item(latex, x0, x1, base, span["size"], style, large))
     return items
+
+
+def take_slashes(
+    items: list[Item], shapes: list[pymupdf.Rect], slashes: list[pymupdf.Rect]
+) -> tuple[list[Item], list[pymupdf.Rect]]:
+    """Turn slashes that are drawn as shapes into characters."""
+    for slash in slashes:
+        beside = [
+            item
+            for item in items
+            if not item.floats
+            and is_slash_in_line(slash, item.y, item.size)
+            and -0.4 * item.size < item.x0 - slash.x1 < 0.5 * item.size
+        ]
+        if not beside:
+            continue
+        after = min(beside, key=lambda item: item.x0)
+        items.append(Item("/", slash.x0, slash.x1, after.y, after.size))
+        around = slash + (-1, -1, 1, 1)
+        shapes = [shape for shape in shapes if shape not in around]
+    return items, shapes
 
 
 # --- Structure --------------------------------------------------------------------
@@ -410,6 +450,15 @@ def place_accents(items: list[Item]) -> list[Item]:
         ]
         if negation:
             under = [item for item in under if item.latex in NEGATED]
+        alone = not any(
+            item.x0 < accent.x1 and item.x1 > accent.x0
+            for item in items
+            if item is not accent
+        )
+        if alone and accent.latex == r"\tilde":  # it means "proportional to"
+            items = [item for item in items if item is not accent]
+            items.append(replace(accent, latex=r"\sim", style=""))
+            continue
         if len(under) != 1:
             raise Unclear("accent without a letter")
         letter = under[0]
@@ -554,10 +603,17 @@ def build_row(items: list[Item]) -> str:
     latex = re.sub(r"\\text\{(\w)\}\.\s*\\text\{(\w)\}\.", r"\\text{\1.\2.}", latex)
     latex = latex.replace(r"\cdot \cdot \cdot", r"\cdots")
     # "then A will attack" is one text, not four.
-    latex = re.sub(r"\}\\ \\text\{", " ", latex)
+    # Not so after the "}" of an exponent.
+    latex = re.sub(
+        r"(?<=\\text)\{([^{}]*)\}(?:\\ \\text\{([^{}]*)\})+", join_texts, latex
+    )
     latex = re.sub(r" {2,}", " ", latex).strip()
     check_brackets(latex)
     return latex
+
+
+def join_texts(match: re.Match[str]) -> str:
+    return "{" + " ".join(re.findall(r"\{([^{}]*)\}", match[0])) + "}"
 
 
 def split_rows(items: list[Item]) -> list[list[Item]]:
@@ -615,6 +671,8 @@ def equation_latex(
     if not items:
         raise Unclear("no text")
     shapes = [shape for shape in drawn_shapes(page) if shape.intersects(area)]
+    slashes = [slash for slash in drawn_slashes(page) if slash.intersects(area)]
+    items, shapes = take_slashes(items, shapes, slashes)
     if any(shape.height > 2.5 for shape in shapes):
         raise Unclear("drawing")
     items = build_ruled(place_accents(settle(items)), shapes)
@@ -648,6 +706,63 @@ def split_around(
     return parts
 
 
+def is_prose_line(text: str) -> bool:
+    """A line of a paragraph, which has several words and no relation sign."""
+    words = re.findall(r"[^\W\d_]{3,}", text)
+    letters = sum(map(len, words))
+    return (
+        len(words) >= 5
+        and letters >= 0.6 * len(re.sub(r"\s", "", text))
+        and not RELATION.search(text)
+    )
+
+
+def page_rows(page: pymupdf.Page, area: pymupdf.Rect) -> list[tuple[float, float, str]]:
+    """The top, bottom and text of each line in an area, put together from its parts."""
+    parts = []
+    for block in page.get_text("dict", flags=0)["blocks"]:
+        for line in block.get("lines", []):
+            spans = [span for span in line["spans"] if span["text"].strip()]
+            box = pymupdf.Rect(line["bbox"])
+            if spans and (box.tl + box.br) / 2 in area:
+                base = max(spans, key=lambda span: span["size"])["origin"][1]
+                parts.append((base, box, "".join(span["text"] for span in spans)))
+    rows: list[list[tuple[float, pymupdf.Rect, str]]] = []
+    for part in sorted(parts, key=lambda part: part[0]):
+        if rows and part[0] - rows[-1][0][0] < 0.35 * part[1].height:
+            rows[-1].append(part)
+        else:
+            rows.append([part])
+    return [
+        (
+            min(box.y0 for _, box, _ in row),
+            max(box.y1 for _, box, _ in row),
+            " ".join(text for *_, text in sorted(row, key=lambda part: part[1].x0)),
+        )
+        for row in rows
+    ]
+
+
+def take_prose(
+    page: pymupdf.Page, area: pymupdf.Rect, text: str
+) -> tuple[str, pymupdf.Rect]:
+    """Separate a paragraph above an equation that was taken for a part of it.
+
+    The text is what the page's Markdown has for the area.
+    """
+    lines = PICTURE_MARKS.sub("", text).strip().split("<br>")
+    rows = page_rows(page, area)
+    prose = [n for n, line in enumerate(lines) if is_prose_line(line)]
+    printed = [n for n, row in enumerate(rows) if is_prose_line(row[2])]
+    if not prose or not printed or prose[0] != 0 or printed[0] != 0:
+        return "", area
+    result = ""
+    for line in lines[: prose[-1] + 1]:
+        result = resolve_line_end(result, " ".join(line.split()))
+    top = rows[printed[-1]][1] + 1
+    return result, pymupdf.Rect(area.x0, min(top, area.y1), area.x1, area.y1)
+
+
 def rough_text(page: pymupdf.Page, area: pymupdf.Rect) -> str:
     return " ".join(page.get_textbox(area + (-2, -2, 2, 2)).split())
 
@@ -658,6 +773,7 @@ def mark_equations(
     diagrams: set[int],
     figures: Figures | None,
     trusted: set[tuple[str, str]],
+    markdown: str,
     *,
     readable: bool,
 ) -> list[tuple[int, int, str]]:
@@ -673,9 +789,17 @@ def mark_equations(
     for box in boxes:
         if box.kind != "formula":
             continue
-        for part in split_around(box.area, paragraphs):
+        prose, area = "", box.area
+        if readable:
+            prose, area = take_prose(page, area, markdown[box.start : box.stop])
+        if prose:
+            edits.append((box.start, box.start, f"{prose}\n\n"))
+            if area.height < 5:
+                edits.append((box.start, box.stop, ""))
+                continue
+        for part in split_around(area, paragraphs):
             position = box.start
-            if part.y0 > box.area.y0:  # it belongs behind the paragraph above it
+            if part.y0 > area.y0:  # it belongs behind the paragraph above it
                 position = max(
                     other.stop
                     for other in boxes

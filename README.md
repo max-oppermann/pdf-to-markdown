@@ -14,6 +14,8 @@ paste into LLM context windows.
 - Can save the figures, tables and photos as image files and refer to them in the text.
 - Puts note numbers, hyphens and split words right that the PDF garbles.
 - Writes displayed equations as LaTeX, and marks indices and exponents in the text.
+- Finds slashes that are only drawn as shapes, so that `100 km/hour` stays that way.
+- Keeps program code in code blocks, with its lines and indentation.
 - Repairs characters that the PDF's fonts fail to identify, such as `e�forts`,
   `speci��c` or `Stra�e`, or identify wrongly, such as `signi!cant`.
 - Reads scanned pages with RapidOCR, which runs locally.
@@ -97,6 +99,7 @@ Markdown. In the text, a line such as this stands where the figure belongs:
 ```
 
 The name contains the page of the PDF and the number that the caption gives the figure.
+The caption may stand above or below the figure, or beside it in the margin.
 The caption itself is only in the text, not in the image, so it cannot give away the
 answer on a flashcard. The four characters after the title are derived from the PDF, which
 keeps the names of two books apart. Works with `--split-chapters` as well.
@@ -182,6 +185,9 @@ Other PDFs name their glyphs correctly (`f_i`) but map them to the wrong text, s
 ligature comes out as punctuation: `signi!cant`, `di#cult`, `$ag`. Where a font's
 map gives a glyph back its own code, the converter uses the glyph's name instead.
 
+A few fonts for mathematics even name their glyphs wrongly, so that `2.5 • 10` comes out
+as `2.5 i 10`. A letter that is drawn as a filled circle is therefore read as `•`.
+
 Some text is readable but in the wrong place or form. The converter corrects this
 before the layout analysis writes the Markdown:
 
@@ -190,7 +196,11 @@ before the layout analysis writes the Markdown:
   in `Rechts- und Amtshilfe`, `al-Qaeda`, and in words that the document also hyphenates
   in the middle of a line.
 - Spaces that the next letter is printed over are removed (`Ent wicklung`).
-- Underlining is ignored. It mostly marks links, and Markdown has no equivalent.
+- Underlining and highlighting are ignored. They mostly mark links and headings, and
+  Markdown has no equivalent.
+- A slash that is drawn as a shape between two letters is written as `/`.
+- Letters, indices and operators that the PDF stores apart from their line return to
+  their place, as in `for all x, y, and z`.
 
 Paragraphs that a page or column break splits are joined, and footnotes or captions in
 between move behind them. Every footnote gets its own paragraph. A footnote or line of
