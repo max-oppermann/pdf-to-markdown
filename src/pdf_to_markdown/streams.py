@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from typing import NamedTuple
 
 import pymupdf
@@ -25,7 +26,10 @@ MIN_SIDE_PAGES = 0.2
 MIN_REPEATS = 3  # of a running head
 MIN_PAGE_NUMBERS = 10
 MIN_CAPTIONS = 20
+MIN_LIKENESS = 0.85  # of a title that OCR has read to its bookmark
 DOTS = re.compile(r"[\s\x00-\x1f]*(?:\.[\s\x00-\x1f]?){4,}[\s\x00-\x1f]*")
+# A word of a European language, which OCR has not made up
+LIKELY_WORD = re.compile(r"(?!.*[^aeiouyäöüAEIOUÄÖÜ]{9})[A-ZÄÖÜ]?[a-zäöüß]{4,}")
 PAGE_NUMBER = re.compile(r"\d{1,4}|[ivxlc]+", re.IGNORECASE)
 ENUMERATOR = re.compile(r"(?:[–—•-]|\d{1,2}[.)]|[a-z]\))\s")
 # Numbers of more than three digits have a thin space, as in "367 000".
@@ -200,6 +204,10 @@ class Streams:
     outline: dict[int, set[str]]  # titles by page, without spaces
     sections: dict[int, str] = field(default_factory=dict)  # titles by page
     head_texts: set[str] = field(default_factory=set)
+    scanned: bool = False  # so that letters can be wrong, and some lines missing
+    text_top: float = 0  # where the text starts on the pages of a scan
+    text_sides: tuple[float, float] = (0, 0)
+    vocabulary: Counter[str] = field(default_factory=Counter)  # of a scan
     lowest_head: float = 0
     numbered_sizes: dict[bool, float] = field(default_factory=dict)  # 1. and a)
     largest: float = 0  # size of a heading
@@ -228,6 +236,8 @@ class Streams:
     def is_running_head(self, line: Line) -> bool:
         if (line.style, round(line.base / 3)) in self.running_heads:
             return True
+        if line.area.y1 < self.text_top:
+            return True
         # One that stands a little lower than on the other pages
         return line.text in self.head_texts and line.base < self.lowest_head + 15
 
@@ -240,14 +250,65 @@ class Streams:
             and any(line.style == style for style, _ in self.running_heads)
         )
 
+    def is_noise(self, line: Line, in_picture: bool) -> bool:
+        """Whether OCR has read something in a picture that is no text."""
+        printed = sum(not char.isspace() for char in line.text)
+        # OCR can leave out spaces, as in "KönigreichSachsen".
+        words = re.findall(r"[^\W\d_][a-zäöüß]+|[^\W\d_]+", line.text)
+        known = [word for word in words if len(word) > 2 and self.vocabulary[word] > 2]
+        share = sum(map(len, known)) / max(1, printed)
+        if in_picture:
+            return share < 0.5 or len(known) < 3
+        likely = [word for word in words if LIKELY_WORD.fullmatch(word)]
+        readable = sum(len(word) for word in words if word in known or word in likely)
+        if self.is_heading(line):
+            odd = re.search(r"[\^|~<>_%{}#\u0370-\u03ff]", line.text)
+            return bool(odd) or readable < 0.4 * printed
+        # Of a line in a handwriting or in old type, only a few words can be read.
+        digits = sum(map(str.isdigit, line.text))
+        odd = re.search(r"[^\w\s.,;:!?»«›‹()'\"–/&-]", line.text) or not self.is_main(
+            line
+        )
+        if odd and printed > 12 and readable + digits < 0.35 * printed:
+            return True
+        if any(self.vocabulary[word] > 20 for word in words):
+            return False
+        if self.is_main(line) and re.fullmatch(r"[^\W_][\w\s.,/-]*", line.text):
+            return False  # the end of a word, or an abbreviation in a list
+        return max(map(len, words), default=0) < 3 and not digits
+
+    def is_in_outline(self, text: str, *numbers: int) -> bool:
+        """Whether a bookmark that leads to one of these pages has this title."""
+        text = plain(text)
+        titles = {title for n in numbers for title in self.outline.get(n, ())}
+        if not self.scanned:
+            return text in titles
+        return any(
+            len(title) > 5
+            and (
+                text.startswith(title)
+                or SequenceMatcher(None, text, title).ratio() > MIN_LIKENESS
+            )
+            for title in titles
+        )
+
     def is_page_number(self, line: Line) -> bool:
+        if self.scanned and line.text.isdecimal():
+            left, right = self.text_sides
+            return line.right < left or line.left > right
         return (line.style, round(line.base / 3)) in self.page_numbers and bool(
             PAGE_NUMBER.fullmatch(line.text)
         )
 
 
-def find_streams(document: pymupdf.Document) -> Streams | None:
-    """The typefaces of the main text and of the text beside it, if there are two."""
+def find_streams(
+    document: pymupdf.Document, *, vocabulary: Counter[str] | None = None
+) -> Streams | None:
+    """The typefaces of the main text and of the text beside it, if there are two.
+
+    A scan comes with its vocabulary, the words that OCR has read in it.
+    """
+    scanned = vocabulary is not None
     flags = pymupdf.TEXT_PRESERVE_WHITESPACE
     pages = [
         read_lines(page.get_text("dict", flags=flags)["blocks"]) for page in document
@@ -263,7 +324,8 @@ def find_streams(document: pymupdf.Document) -> Streams | None:
     if count < MIN_SIDE_SHARE * (count + sizes[main]):
         return None
 
-    streams = Streams(main, side, False, False, set(), set(), {})
+    streams = Streams(main, side, False, False, set(), set(), {}, scanned=scanned)
+    streams.vocabulary = vocabulary or Counter()
     streams.largest = max(
         style.size for style in sizes if style.family in (main.family, side.family)
     )
@@ -295,6 +357,16 @@ def find_streams(document: pymupdf.Document) -> Streams | None:
             above.block == line.block and 4 < above.left - line.left < 25
             for above, line in zip(body, body[1:])
         )
+    if scanned:  # OCR reads the white titles above the text differently every time
+        tops = [
+            min(l.area.y0 for l in ls if streams.is_main(l))
+            for ls in pages
+            if any(map(streams.is_main, ls))
+        ]
+        streams.text_top = sorted(tops)[len(tops) // 20] - 0.8 * main.size
+        lefts = sorted(l.left for ls in pages for l in ls if streams.is_main(l))
+        rights = sorted(l.right for ls in pages for l in ls if streams.is_main(l))
+        streams.text_sides = lefts[len(lefts) // 50], rights[-len(rights) // 50]
     streams.indented = indents > len(pages) / 4
     streams.has_captions = captions >= MIN_CAPTIONS
     # One that occurs only once, as in an appendix, still has the place of the others.

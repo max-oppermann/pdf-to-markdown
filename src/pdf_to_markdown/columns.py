@@ -47,7 +47,18 @@ def find_gutter(lines: list[Line]) -> float | None:
     for x in sorted({line.left for line in lines}):
         right = [line for line in lines if line.left >= x - 0.5]
         left = [line for line in lines if line.right <= x - MIN_GUTTER]
-        crossing = len(lines) - len(right) - len(left)
+        if not left or not right:
+            continue
+        # Lines above or below both columns do not matter.
+        top = max(min(l.base for l in side) for side in (left, right))
+        bottom = min(max(l.base for l in side) for side in (left, right))
+        few = min(len(left), len(right)) < 3  # maybe just a word that stands apart
+        crossing = sum(
+            (few or top <= line.base <= bottom)
+            and line.left < x - 0.5
+            and line.right > x - MIN_GUTTER
+            for line in lines
+        )
         score = min(len(left), len(right)) - 2 * crossing
         if score <= best or not any(
             overlap(a.area.y0, a.area.y1, b.area.y0, b.area.y1) > 0
@@ -86,7 +97,7 @@ def split_columns(lines: list[Line]) -> list[list[Line]]:
     return result
 
 
-def find_table(lines: list[Line], *, main: bool) -> list[Line]:
+def find_table(lines: list[Line], *, main: bool, share: float = 0.4) -> list[Line]:
     """The lines of a table or timeline that layout analysis has missed.
 
     Unlike the lines of a text in columns, its entries do not fill their columns.
@@ -97,7 +108,7 @@ def find_table(lines: list[Line], *, main: bool) -> list[Line]:
     if len(several) < 3:
         return []
     first, last = several[0], several[-1]
-    if len(several) < 0.4 * (last - first + 1):
+    if len(several) < share * (last - first + 1):
         return []
     columns = find_columns(rows[first : last + 1])
     # The last entry can have more than one line.
@@ -225,6 +236,7 @@ def write_table(lines: list[Line], *, main: bool) -> list[list[str]]:
     columns = page_columns(lines)
     rows = group_rows(split_lines(lines, wide_spaces=len(columns) == 3))
     result: list[list[str]] = []
+    last_base = 0.0
     for row in rows:
         texts = [""] * len(columns)
         for cell in row:
@@ -235,7 +247,10 @@ def write_table(lines: list[Line], *, main: bool) -> list[list[str]]:
             texts[place] = f"{texts[place]} {cell.text}".strip()
         texts = [tidy_cell(text) for text in texts]
         above = result[-1] if result else None
-        continues = above and above[-1] and not any(texts[:-1])
+        gap = row[0].base - last_base
+        last_base = row[0].base
+        near = gap < 2.5 * row[0].style.size
+        continues = near and above and above[-1] and not any(texts[:-1])
         # The date of an entry can start on the line above its text.
         if above and (continues or main and not above[-1]):
             for place, text in enumerate(texts):

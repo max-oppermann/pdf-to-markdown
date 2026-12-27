@@ -208,6 +208,13 @@ Other PDFs name their glyphs correctly (`f_i`) but map them to the wrong text, s
 ligature comes out as punctuation: `signi!cant`, `di#cult`, `$ag`. Where a font's
 map gives a glyph back its own code, the converter uses the glyph's name instead.
 
+This also works for scans of such books that carry the invisible text of an earlier OCR.
+OCR only guesses typefaces and knows no colors, so the converter takes those, the box
+icons, the coloured areas and the exact height of each line from the page images. It
+drops what OCR read in pictures, corrects frequent slips such as `Osterreich` by the
+other words of the book, and reads overlooked dates in timelines again. What the earlier
+OCR misread beyond that stays wrong, so check numbers and names before relying on them.
+
 If the same letter follows a ligature, as in `Gleichheit` or `Schifffahrt`, MuPDF can
 take it for a double print and drop it. The converter puts it back. Some files also print
 a space on top of each ligature, which would give `schritt weise` or `Offi ziere`. That

@@ -47,6 +47,7 @@ from .columns import (
     split_paragraphs,
     write_table,
 )
+from .scans import Scan
 from .streams import (
     CAPTION_NUMBER,
     DOTS,
@@ -55,7 +56,6 @@ from .streams import (
     Streams,
     letters,
     make_line,
-    plain,
     read_lines,
 )
 from .text_layer import (
@@ -81,7 +81,14 @@ INDEX_ENTRY = re.compile(
     r"[^\W\d_]{2}.*?\s\d{1,3}(?: ?ff?\.)?(?:[-–, ]+\d+(?: ?ff?\.)?)*,?$"
 )
 MIN_INDEX_ENTRIES = 8
+MAX_CELL = 160  # letters in a table within the main text
+YEAR_IN_TEXT = re.compile(r"(?<!\d)1\d{3}(?: ?[-–/] ?\d{2,4})?(?!\d)")
 YEARS = re.compile(r"\d{4}(\s?[-–]\s?\d{4})?")
+YEAR = re.compile(r"\d{4}(?: ?[-–/] ?\d{2,4})?")
+DAY = re.compile(
+    r"(?:[\d./–-]+ ?)?(?:Jan|Feb|März|Apr|Mai|Jun|Jul|Aug|Sep|Okt|Nov|Dez)[a-z]*"
+)
+MIN_DATES = 4  # of a timeline
 OPEN_END = re.compile(r"[^\W_]$|[,–—-]$")
 
 
@@ -121,6 +128,20 @@ def is_index(lines: list[Line]) -> bool:
         and len(entries) > 0.6 * len(lines)
         and max(ends.values()) < 0.4 * len(entries)
     )
+
+
+def area_in(area: tuple, inset: float) -> tuple:
+    x0, y0, x1, y1 = area
+    return x0 + inset, y0 - inset / 4, x1 - inset, y1 + inset / 4
+
+
+def is_date(line: Line) -> bool:
+    return bool(YEAR.fullmatch(line.text) or DAY.fullmatch(line.text))
+
+
+def is_running_text(cells: list[list[str]]) -> bool:
+    """Whether a supposed timeline is just text in columns."""
+    return len(cells) < 4 or any(len(cell) > MAX_CELL for row in cells for cell in row)
 
 
 def find_cut_lines(page: Page, box: tuple, lines: list[Line]) -> list[Line]:
@@ -435,8 +456,9 @@ def is_unfinished(box: list[Paragraph]) -> bool:
 class Arranger:
     """Arranges page after page, as text can continue from one to the next."""
 
-    def __init__(self, streams: Streams) -> None:
+    def __init__(self, streams: Streams, scan: Scan | None = None) -> None:
         self.streams = streams
+        self.scan = scan
         self.markers: dict[int, list[str]] = {}  # for each box of a page
         self.lines: dict[int, list[Line]] = {}  # by the identity of their paragraph
         self.main_open = False  # whether the last main text was not a heading
@@ -448,6 +470,18 @@ class Arranger:
     def arrange(self, page: Page, blocks: list[dict]) -> list[Paragraph] | None:
         streams = self.streams
         lines = read_lines(blocks)
+        if streams.scanned:
+            pictures = [
+                pymupdf.Rect(box[:4]) for box in page.boxes if box[4] == "picture"
+            ]
+            lines = [
+                line
+                for line in lines
+                if not streams.is_noise(
+                    line,
+                    any((l.tl + l.br) / 2 in p for l in [line.area] for p in pictures),
+                )
+            ]
         if not any(map(self._is_text, lines)) and any(
             not streams.is_running_head(line) and not line.is_unreadable
             for line in lines
@@ -456,10 +490,9 @@ class Arranger:
 
         result: list[Paragraph] = []
         rest: list[Line] = []
-        titles = streams.outline.get(page.number, set())
         for line in lines:
             if streams.is_running_head(line):
-                in_outline = plain(line.text) in titles and not any(
+                in_outline = streams.is_in_outline(line.text, page.number) and not any(
                     other is not line and other.text == line.text for other in lines
                 )
                 if in_outline:
@@ -483,8 +516,13 @@ class Arranger:
                 figure = sum(line.is_unreadable for line in inside) > 0.3 * len(inside)
                 if figure or not inside or is_index(inside) or is_cut_apart(page, box):
                     continue
-                titles_in_table = find_cut_lines(page, box, inside)
                 main = any(map(streams.is_main, inside))
+                if streams.scanned:
+                    if main and sum(is_date(line) for line in inside) >= MIN_DATES:
+                        continue  # a timeline, which is completed below
+                    if find_table(leave_out_notes(inside), main=main):
+                        continue  # which finds the cells, instead of guessing lines
+                titles_in_table = find_cut_lines(page, box, inside)
                 if titles_in_table or main:
                     # Its columns run through a title above it, or entries share a row.
                     below = [l for l in inside if l not in titles_in_table]
@@ -529,7 +567,6 @@ class Arranger:
     def mark_page_headers(self, page: Page, blocks: list[dict], boxes: list) -> list:
         """Find the running heads and page numbers on a page left to layout analysis."""
         streams = self.streams
-        titles = streams.outline.get(page.number, set())
         lines = read_lines([block for block in blocks if block["type"] == 0])
         result = []
         for box in boxes:
@@ -538,7 +575,7 @@ class Arranger:
             if inside and all(
                 streams.is_page_number(line)
                 or streams.is_running_head(line)
-                and plain(line.text) not in titles
+                and not streams.is_in_outline(line.text, page.number)
                 for line in inside
             ):
                 box = [*box[:4], "page-header", *box[5:]]
@@ -580,6 +617,12 @@ class Arranger:
             else:
                 side.append(line)
         main += headings
+        dates = [line for line in main if is_date(line)]
+        if streams.scanned and len(dates) >= MIN_DATES:
+            for line in [line for line in side if is_date(line)]:
+                if any(abs(line.left - other.left) < 5 for other in dates):
+                    side.remove(line)
+                    main.append(line)
         # The second line of a heading is indented.
         for line in list(side):
             if streams.is_heading(line) and any(
@@ -616,9 +659,18 @@ class Arranger:
             )
         ]
         body = [line for line in main if line not in margin]
-        text = [line for line in body if streams.is_main(line)]
-        if lines := [] if is_index(text) else find_table(text, main=True):
-            cells = write_table(lines, main=True)
+        text = [
+            line
+            for line in body
+            if streams.is_main(line) or streams.scanned and is_date(line)
+        ]
+        dated = self.scan and sum(map(is_date, text)) >= MIN_DATES
+        if dated:
+            text = self._complete_timeline(page.number, text)
+        share = 0.2 if dated else 0.4  # as lines can be missing
+        lines = [] if is_index(text) else find_table(text, main=True, share=share)
+        cells = write_table(lines, main=True) if lines else []
+        if cells and not is_running_text(cells):
             result.append(Paragraph(lines, cells=cells))
             body = [line for line in body if line not in lines]
             self.main_open = False
@@ -675,10 +727,7 @@ class Arranger:
                 continue
             text = paragraph.text
             # A photo can take up the page that the bookmark leads to.
-            if any(
-                plain(text) in streams.outline.get(number, ())
-                for number in (page.number, page.number - 1)
-            ):
+            if streams.is_in_outline(text, page.number, page.number - 1):
                 self._enlarge(paragraph.lines, streams.largest)
             elif ENUMERATOR.match(text):
                 self._enlarge(
@@ -691,6 +740,54 @@ class Arranger:
             result.insert(place, table)
             self.main_open = False
         return result
+
+    def _complete_timeline(self, number: int, lines: list[Line]) -> list[Line]:
+        """Add the dates of a timeline in a scan that OCR has overlooked before."""
+        years = [line for line in lines if YEAR.fullmatch(line.text)]
+        days = [line for line in lines if is_date(line) and line not in years]
+        column = max(
+            ([l for l in years if abs(l.left - year.left) < 5] for year in years),
+            key=len,
+            default=[],
+        )
+        if len(column) >= 2:
+            left = min(line.left for line in column) - 4
+            right = max(line.right for line in column) + 4
+        elif len(days) >= MIN_DATES:
+            right = min(line.left for line in days) - 4
+            left = right - 7.5 * days[0].style.size
+        else:
+            return lines
+        found = []
+        for row in group_rows(lines):
+            if any(overlap(cell.left, cell.right, left, right) > 0 for cell in row):
+                continue
+            line = self._read_date(number, row[0], left, right)
+            if line and YEAR.fullmatch(line.text):
+                found.append(line)
+        return lines + found
+
+    def _read_date(
+        self, number: int, beside: Line, left: float, right: float
+    ) -> Line | None:
+        base, size = beside.base, beside.style.size
+        area = (left, base - size, right, base + 0.4 * size)
+        # A wrong year would be worse than none.
+        read = Counter(
+            year[0]
+            for inset in (0, 2, 4)
+            if (
+                year := YEAR_IN_TEXT.search(
+                    self.scan.read(number, area_in(area, inset))
+                )
+            )
+        )
+        text, votes = max(read.items(), key=lambda item: item[1], default=("", 0))
+        if votes < 2:
+            return None
+        span = beside.spans[0] | {"text": text, "origin": (left + 4, base)}
+        span["bbox"] = (left + 4, area[1], right - 4, base)
+        return Line([{"spans": [span], "bbox": span["bbox"]}], beside.block)
 
     def _arrange_side(
         self, side: list[Line], tables: list[Paragraph], page: Page
@@ -793,7 +890,7 @@ def find_panels(page: pymupdf.Page) -> tuple[list[pymupdf.Rect], list[pymupdf.Re
 
 @contextlib.contextmanager
 def arranged_pages(
-    streams: Streams | None, words: Counter[str]
+    streams: Streams | None, words: Counter[str], scan: Scan | None = None
 ) -> Iterator[dict[int, list[str]]]:
     """Let pymupdf4llm use this arrangement of the pages while this context is active.
 
@@ -802,7 +899,7 @@ def arranged_pages(
     if streams is None:
         yield {}
         return
-    arranger = Arranger(streams)
+    arranger = Arranger(streams, scan)
     markers: dict[int, list[str]] = {}
     chunks: dict[tuple, Paragraph] = {}
     current: dict = {}
@@ -811,7 +908,8 @@ def arranged_pages(
     get_raw_lines = document_layout.get_raw_lines
 
     def remember_page(page: pymupdf.Page, **options) -> None:
-        get_layout(page, **options)
+        with scan.as_stored() if scan else contextlib.nullcontext():
+            get_layout(page, **options)
         current["page"] = page
         current["grids"] = {
             tuple(pymupdf.IRect(box["group_bbox"])): [
@@ -824,7 +922,7 @@ def arranged_pages(
     def arrange(page_rect, blocks, boxes, **options) -> list:
         page = current["page"]
         chunks.clear()
-        panels, icons = find_panels(page)
+        panels, icons = scan.areas(page) if scan else find_panels(page)
         info = Page(
             page.number,
             page_rect,
@@ -856,6 +954,7 @@ def arranged_pages(
         return paragraph_lines(paragraph.lines, words)
 
     with (
+        mock.patch.object(scan or arranger, "look_at_image", True, create=True),
         mock.patch.object(document_layout, "get_layout_locked", remember_page),
         mock.patch.object(document_layout.utils, "find_reading_order", arrange),
         mock.patch.object(document_layout, "get_raw_lines", lines_of_box),

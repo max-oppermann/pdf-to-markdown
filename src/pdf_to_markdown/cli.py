@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import re
 import shutil
@@ -38,6 +39,7 @@ from .list_numbers import protect_list_numbers
 from .notes import text_taken_for_footers, tidy_footnotes
 from .paragraphs import join_split_paragraphs, tidy_picture_text
 from .printed_contents import printed_outline
+from .scans import Scan, is_scan
 from .sidebars import arranged_pages, has_markers, join_streams, join_texts
 from .streams import DOTS, find_streams, readable_text
 from .text_layer import (
@@ -372,8 +374,13 @@ def convert_pdf_pages(
         with (
             images_left_out(),
             mock.patch.object(document_layout, "make_ocr_decision", decide_ocr),
-            corrected_text(document, words, keep_details=streams is not None),
-            arranged_pages(streams, words) as arranged,
+            corrected_text(
+                document,
+                words,
+                keep_details=streams is not None,
+                keep_gaps=streams is not None and scan is None,
+            ),
+            arranged_pages(streams, words, scan) as arranged,
         ):
             chunks = pymupdf4llm.to_markdown(
                 document,
@@ -419,13 +426,19 @@ def convert_pdf_pages(
             texts = [text + footer for text, footer in zip(texts, footers)]
         return [tidy(number, text) for number, text in enumerate(texts)]
 
-    with pymupdf.open(pdf_path) as document:
+    with pymupdf.open(pdf_path) as document, contextlib.ExitStack() as stack:
         repair = repair_glyphs(document)
         document = repair.document
         if repair.glyphs:
             found = ", ".join(sorted(set(repair.glyphs.values())))
             print(f"Repaired unreadable glyphs: {found}")
-        streams = find_streams(document)
+        scan = Scan(document) if not force_ocr and is_scan(document) else None
+        if scan:
+            stack.enter_context(scan.restyled())
+        streams = find_streams(document, vocabulary=scan and scan.words)
+        if scan and not streams:  # layout analysis does not need the look
+            scan = None
+            stack.close()
 
         if force_ocr:
             pages = extract(document, OCRMode.FORCE_DROP_OLD)

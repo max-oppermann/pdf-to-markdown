@@ -893,11 +893,12 @@ def clean_blocks(
     *,
     pointers: bool,
     keep_details: bool,
+    keep_gaps: bool,
 ) -> None:
     close_ligatures(blocks, raw_blocks)
     drop_overprinted_spaces(blocks, raw_blocks)
     write_slashes(blocks, raw_blocks, slashes)
-    if keep_details:
+    if keep_gaps:
         mark_gaps(blocks, raw_blocks)
     drop_empty_spans(blocks, raw_blocks)
     open_gaps(blocks, raw_blocks)
@@ -923,12 +924,16 @@ def clean_blocks(
 
 @contextlib.contextmanager
 def corrected_text(
-    document: pymupdf.Document, words: Counter[str], *, keep_details: bool = False
+    document: pymupdf.Document,
+    words: Counter[str],
+    *,
+    keep_details: bool = False,
+    keep_gaps: bool = False,
 ) -> Iterator[None]:
     """Let pymupdf4llm see corrected text while this context is active.
 
     The words are those that count_words() finds in the document. If the details are
-    kept, a change of color starts a new span, and wide gaps between numbers are tabs.
+    kept, a change of color starts a new span. If the gaps are, wide ones are tabs.
     """
     pointers = find_pointers(document)
     extract = pymupdf.TextPage.extractDICT
@@ -947,6 +952,7 @@ def corrected_text(
             found,
             pointers=pointers,
             keep_details=keep_details,
+            keep_gaps=keep_gaps,
         )
         return page
 

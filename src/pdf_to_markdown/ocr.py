@@ -15,9 +15,7 @@ import pymupdf
 def _engine():
     from rapidocr import RapidOCR  # slow to import, and most PDFs never need it
 
-    engine = RapidOCR()
-    logging.getLogger("RapidOCR").setLevel(logging.ERROR)
-    return engine
+    return RapidOCR()
 
 
 def read_text(pixmap: pymupdf.Pixmap) -> str:
@@ -25,7 +23,10 @@ def read_text(pixmap: pymupdf.Pixmap) -> str:
     image = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(
         pixmap.height, pixmap.width, 3
     )
-    return " ".join(_engine()(image).txts or ())
+    engine = _engine()
+    # Each new engine, also that of pymupdf4llm, turns its messages on again.
+    logging.getLogger("RapidOCR").setLevel(logging.ERROR)
+    return " ".join(engine(image).txts or ())
 
 
 def ocr_page(page: pymupdf.Page, **options) -> None:
