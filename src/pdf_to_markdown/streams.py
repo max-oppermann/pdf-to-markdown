@@ -1,0 +1,356 @@
+"""Tell the main text of a book from the text in the boxes beside it.
+
+Books with boxes set the two in different typefaces. This module finds out which ones, and
+what the headings, running heads, page numbers and captions look like.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import NamedTuple
+
+import pymupdf
+
+from .text_layer import (
+    SMALL_CAPITALS,
+    WHITE,
+    is_horizontal,
+    line_text,
+)
+
+MIN_SIDE_SHARE = 0.2  # of the text that is set in either of the two typefaces
+MIN_SIDE_PAGES = 0.2
+MIN_REPEATS = 3  # of a running head
+MIN_PAGE_NUMBERS = 10
+MIN_CAPTIONS = 20
+DOTS = re.compile(r"[\s\x00-\x1f]*(?:\.[\s\x00-\x1f]?){4,}[\s\x00-\x1f]*")
+PAGE_NUMBER = re.compile(r"\d{1,4}|[ivxlc]+", re.IGNORECASE)
+ENUMERATOR = re.compile(r"(?:[–—•-]|\d{1,2}[.)]|[a-z]\))\s")
+# Numbers of more than three digits have a thin space, as in "367 000".
+CAPTION_NUMBER = re.compile(r"\d{3}(?:\s?[/–-]\s?\d{3})*(?=[ \t]*$|[ \t]+\S)")
+STYLE_WORDS = re.compile(
+    r"^[A-Z]{6}\+|-?(Bold|Italic|Oblique|Roman|Regular|Medium|Light)|-SC\d+"
+)
+SAME_TYPEFACE = {"Helvetica": "ArialMT"}  # as good as, and mixed in some books
+
+
+class Style(NamedTuple):
+    family: str
+    size: float
+
+
+def family(font: str) -> str:
+    name = STYLE_WORDS.sub("", font)
+    return SAME_TYPEFACE.get(name, name)
+
+
+def plain(text: str) -> str:
+    return re.sub(r"[\W_]", "", text).lower()
+
+
+def letters(text: str) -> int:
+    return sum(map(str.isalnum, text))
+
+
+@dataclass(eq=False)
+class Line:
+    """A printed line, which MuPDF may have stored in several parts."""
+
+    parts: list[dict]
+    block: int  # of MuPDF
+    text: str = ""
+    area: pymupdf.Rect = field(default_factory=pymupdf.Rect)
+    base: float = 0
+    style: Style = Style("", 0)
+    color: int = 0
+    italic: bool = False
+    bold: bool = False
+
+    def __post_init__(self) -> None:
+        self.parts.sort(key=lambda part: part["bbox"][0])
+        self.text = " ".join(line_text(part).strip() for part in self.parts).strip()
+        self.area = pymupdf.Rect(self.parts[0]["bbox"])
+        for part in self.parts[1:]:
+            self.area |= pymupdf.Rect(part["bbox"])
+        # What most of the letters look like
+        looks: Counter[tuple] = Counter()
+        largest = max(span["size"] for span in self.spans)
+        for span in self.spans:
+            size = largest if SMALL_CAPITALS.search(span["font"]) else span["size"]
+            look = (span["font"], round(size, 1), span["color"], span["flags"])
+            looks[look] += letters(span["text"]) + 0.01 * len(span["text"].strip())
+        font, size, self.color, flags = looks.most_common(1)[0][0]
+        self.style = Style(family(font), size)
+        self.italic = bool(flags & pymupdf.TEXT_FONT_ITALIC)
+        self.bold = bool(flags & pymupdf.TEXT_FONT_BOLD)
+        self.base = self.spans[0]["origin"][1]
+
+    @property
+    def spans(self) -> list[dict]:
+        return [span for part in self.parts for span in part["spans"]]
+
+    @property
+    def left(self) -> float:
+        return self.area.x0
+
+    @property
+    def right(self) -> float:
+        return self.area.x1
+
+    @property
+    def is_unreadable(self) -> bool:
+        """Text in a font without a map, which maps and diagrams often have."""
+        printed = [char for char in self.text if not char.isspace()]
+        bad = sum(char < " " or char == "\ufffd" for char in printed)
+        return bad > 0.3 * len(printed)
+
+
+def make_line(text: str, area: pymupdf.Rect) -> Line:
+    """A bold line that is not printed like this on the page."""
+    box = (area.x0, area.y0, area.x1, area.y0 + 10)
+    span = {"text": text, "font": "", "size": 10, "color": 0, "bbox": box}
+    span |= {"flags": pymupdf.TEXT_FONT_BOLD, "char_flags": 0, "origin": box[:2]}
+    return Line([{"spans": [span], "bbox": box}], -1)
+
+
+def is_enumerator(parts: list[dict]) -> bool:
+    text = " ".join(line_text(part).strip() for part in parts)
+    return bool(ENUMERATOR.fullmatch(f"{text} "))
+
+
+def is_margin_number(part: dict, before: dict) -> bool:
+    """A page number that stands right beside a line of text."""
+    span, other = part["spans"][0], before["spans"][-1]
+    return (
+        bool(PAGE_NUMBER.fullmatch(line_text(part).strip()))
+        and abs(span["size"] - other["size"]) > 0.5
+        and span["color"] != other["color"]
+    )
+
+
+def read_lines(blocks: list[dict]) -> list[Line]:
+    lines: list[Line] = []
+    for number, block in enumerate(blocks):
+        rows: list[list[dict]] = []
+        for part in block.get("lines", []):
+            if not line_text(part).strip() or not is_horizontal(part):
+                continue
+            part["spans"] = [span for span in part["spans"] if span["text"].strip()]
+            base = part["spans"][0]["origin"][1]
+            above = rows[-1] if rows else None
+            if (
+                above
+                and abs(above[0]["spans"][0]["origin"][1] - base) < 1.5
+                and not is_margin_number(part, above[-1])
+                and (
+                    DOTS.match(line_text(part))
+                    or part["bbox"][0] - max(other["bbox"][2] for other in above)
+                    < part["spans"][0]["size"] * (3 if is_enumerator(above) else 1)
+                )
+            ):
+                rows[-1].append(part)
+            else:
+                rows.append([part])
+        lines += [Line(row, number) for row in rows]
+    return join_numbers(lines)
+
+
+def join_numbers(lines: list[Line]) -> list[Line]:
+    """Put a number together that is stored in pieces, as "1" and "14 Alpha Jet"."""
+    pieces = [line for line in lines if re.fullmatch(r"\d{1,2}", line.text)]
+    for piece in sorted(pieces, key=lambda line: -line.left):
+        end, size = piece.right, piece.style.size
+        rest = next(
+            (
+                line
+                for line in lines
+                if line is not piece
+                and abs(line.base - piece.base) < 0.5
+                and abs(line.left - end) < 0.1 * size
+                and line.style == piece.style
+                and line.color == piece.color
+            ),
+            None,
+        )
+        if rest:
+            joined = Line([*piece.parts, *rest.parts], rest.block)
+            joined.text = piece.text + (
+                rest.text if rest.text[:1].isdigit() else f" {rest.text}"
+            )
+            lines[lines.index(rest)] = joined
+            lines.remove(piece)
+    return lines
+
+
+# --- The two texts of a book ------------------------------------------------------
+
+
+@dataclass
+class Streams:
+    """What the lines of a document look like, depending on the text they are from."""
+
+    main: Style
+    side: Style
+    indented: bool  # whether paragraphs of the main text start with an indent
+    has_captions: bool
+    running_heads: set[tuple[Style, int]]  # their style and height on the page
+    page_numbers: set[tuple[Style, int]]  # their style and height on the page
+    outline: dict[int, set[str]]  # titles by page, without spaces
+    sections: dict[int, str] = field(default_factory=dict)  # titles by page
+    head_texts: set[str] = field(default_factory=set)
+    lowest_head: float = 0
+    numbered_sizes: dict[bool, float] = field(default_factory=dict)  # 1. and a)
+    largest: float = 0  # size of a heading
+    color: int = 0  # of the text beside the main text
+
+    def is_main(self, line: Line) -> bool:
+        return (
+            line.style.family == self.main.family
+            # Some lines are a little larger, but headings by more than that.
+            and -0.3 < line.style.size - self.main.size < 0.8
+        )
+
+    def is_side(self, line: Line) -> bool:
+        return (
+            line.style.family == self.side.family
+            and abs(line.style.size - self.side.size) < 0.3
+        )
+
+    def is_heading(self, line: Line) -> bool:
+        return (
+            line.style.family in (self.main.family, self.side.family)
+            and line.style.size > self.side.size + 0.3
+            and not self.is_main(line)
+        )
+
+    def is_running_head(self, line: Line) -> bool:
+        if (line.style, round(line.base / 3)) in self.running_heads:
+            return True
+        # One that stands a little lower than on the other pages
+        return line.text in self.head_texts and line.base < self.lowest_head + 15
+
+    def is_hidden_head(self, line: Line) -> bool:
+        """The wrong running head, left behind under a photo."""
+        return (
+            line.text in self.head_texts
+            and line.bold
+            and line.color == WHITE
+            and any(line.style == style for style, _ in self.running_heads)
+        )
+
+    def is_page_number(self, line: Line) -> bool:
+        return (line.style, round(line.base / 3)) in self.page_numbers and bool(
+            PAGE_NUMBER.fullmatch(line.text)
+        )
+
+
+def find_streams(document: pymupdf.Document) -> Streams | None:
+    """The typefaces of the main text and of the text beside it, if there are two."""
+    flags = pymupdf.TEXT_PRESERVE_WHITESPACE
+    pages = [
+        read_lines(page.get_text("dict", flags=flags)["blocks"]) for page in document
+    ]
+    sizes: Counter[Style] = Counter()
+    for line in (line for lines in pages for line in lines):
+        sizes[line.style] += letters(line.text)
+    if not sizes:
+        return None
+    main = sizes.most_common(1)[0][0]
+    others = [(n, style) for style, n in sizes.items() if style.family != main.family]
+    count, side = max(others, default=(0, main))
+    if count < MIN_SIDE_SHARE * (count + sizes[main]):
+        return None
+
+    streams = Streams(main, side, False, False, set(), set(), {})
+    streams.largest = max(
+        style.size for style in sizes if style.family in (main.family, side.family)
+    )
+    # A book that merely changes its typeface has no text beside its text.
+    both = sum(
+        sum(map(streams.is_main, lines)) >= 5 and sum(map(streams.is_side, lines)) >= 2
+        for lines in pages
+    )
+    if both < MIN_SIDE_PAGES * len(pages):
+        return None
+
+    colors = Counter(l.color for ls in pages for l in ls if streams.is_side(l))
+    streams.color = colors.most_common(1)[0][0]
+    heads: Counter[tuple] = Counter()
+    numbers: Counter[tuple] = Counter()
+    heads_by_page: dict[int, list[Line]] = {}
+    captions = indents = 0
+    for page, lines in zip(document, pages, strict=True):
+        for line in lines:
+            if streams.is_main(line) or streams.is_side(line):
+                captions += bool(CAPTION_NUMBER.match(line.text))
+            elif PAGE_NUMBER.fullmatch(line.text):
+                numbers[line.style, round(line.base / 3)] += 1
+            elif line.area.y1 < 0.1 * page.rect.height:
+                heads[line.style, round(line.base / 3), line.text] += 1
+                heads_by_page.setdefault(page.number, []).append(line)
+        body = [line for line in lines if streams.is_main(line)]
+        indents += sum(
+            above.block == line.block and 4 < above.left - line.left < 25
+            for above, line in zip(body, body[1:])
+        )
+    streams.indented = indents > len(pages) / 4
+    streams.has_captions = captions >= MIN_CAPTIONS
+    # One that occurs only once, as in an appendix, still has the place of the others.
+    for (style, height, text), count in heads.items():
+        if count >= MIN_REPEATS:
+            streams.running_heads |= {(style, height + n) for n in (-1, 0, 1)}
+            streams.head_texts.add(text)
+            streams.lowest_head = max(streams.lowest_head, 3 * height)
+    # A few headings of the same kind can be set in a slightly different size.
+    kinds: dict[bool, Counter[float]] = {}
+    for line in (line for lines in pages for line in lines):
+        if streams.is_heading(line) and ENUMERATOR.match(line.text):
+            kinds.setdefault(line.text[0].isdigit(), Counter())[line.style.size] += 1
+    streams.numbered_sizes = {k: c.most_common(1)[0][0] for k, c in kinds.items()}
+    streams.sections = find_sections(streams, heads_by_page)
+    streams.page_numbers = {k for k, n in numbers.items() if n >= MIN_PAGE_NUMBERS}
+    for _, title, number in document.get_toc():
+        streams.outline.setdefault(number - 1, set()).add(plain(title))
+    return streams
+
+
+def find_sections(
+    streams: Streams, heads_by_page: dict[int, list[Line]]
+) -> dict[int, str]:
+    """Sections whose title is only given by the running heads, by their first page.
+
+    The left page then says "Information" every time, and the right one the topic.
+    """
+    heads = {
+        number: " ".join(line.text for line in lines if streams.is_running_head(line))
+        for number, lines in heads_by_page.items()
+    }
+    counts = Counter(heads.values())
+    topics: dict[str, dict[int, str]] = {}
+    for number, head in heads.items():
+        topic = heads.get(number + 1, "")
+        if counts[head] >= MIN_REPEATS and counts[topic] == 1 and "\ufffd" not in topic:
+            topics.setdefault(head, {})[number] = f"{head}: {topic}"
+    return {
+        number: title
+        for head, found in topics.items()
+        if len(found) > 0.8 * counts[head]
+        for number, title in found.items()
+    }
+
+
+def readable_text(page: pymupdf.Page, streams: Streams) -> str:
+    """The text of a page without the labels of its maps and diagrams.
+
+    A running head counts as well, as the pages with nothing else are maps.
+    """
+    blocks = page.get_text("dict", flags=pymupdf.TEXT_PRESERVE_WHITESPACE)["blocks"]
+    return "\n".join(
+        line.text
+        for line in read_lines(blocks)
+        if streams.is_main(line)
+        or streams.is_side(line)
+        or streams.is_running_head(line)
+    )

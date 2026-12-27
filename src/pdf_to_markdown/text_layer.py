@@ -10,12 +10,19 @@ in ways that can no longer be repaired in the finished Markdown:
 - Every hyphen at the end of a line is dropped, also in "Rechts- und Amtshilfe".
 - Invisible white copies of note numbers appear in the text.
 - A space that the next letter is printed over looks like a gap: "Ent wicklung".
+- A space that is printed over a ligature does as well: "schritt weise".
+- Text that also serves to cut out a picture counts as bold.
 - A slash that is drawn as a shape is no text at all: "km/hour" becomes "km hour".
 - An operator that forms a line of its own, such as "=", is moved out of its line.
 - Letters that come from another part of the file than the line they stand in, such as
   the "x" and "y" in "for all x and y", end up behind the text that follows them.
 - A coloured bar next to a heading counts as highlighting, which cuts its number in two.
 - Program code only keeps its lines if the PDF says that its font is monospaced.
+- The second letter of a ligature has no width, which puts it into every cell of a table
+  row. If the same letter follows, as in "Gleichheit", MuPDF takes it for a second print
+  of the first, which makes it bold and leaves a gap: "Gleic**h** eit".
+- A hyphen that is borrowed from a typewriter font counts as code: "1914`-`1918".
+- Arrows in front of words that the book explains elsewhere stand between the words.
 - Subscripts are not marked, and after an index that is set below an exponent, the rest
   of the line counts as superscript and loses its spaces.
 """
@@ -28,6 +35,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Iterator
 from functools import cache
+from math import inf
 from unittest import mock
 
 import pymupdf
@@ -40,6 +48,7 @@ KEPT_HYPHEN = "\ue0ad"
 # Stand for <sub> and </sub> until finish_subscripts(), so that nothing takes the tags
 # for letters.
 SUBSCRIPT_START, SUBSCRIPT_END = "\ue0b1", "\ue0b2"
+WIDE_SPACE = "\N{EM SPACE}"
 WHITE = 0xFFFFFF
 CONJUNCTIONS = {"und", "oder", "bzw", "sowie", "and", "or"}
 WORD = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
@@ -47,9 +56,16 @@ LAST_WORD = re.compile(r"([^\W_]+(?:-[^\W_]+)*)-$")
 NOTE_NUMBER = re.compile(r"\s*\d{1,4}\s*")
 BULLETS = {*"•▪●◦‣·■□–—-"}
 EXPONENT = re.compile(r"\s*[-−–+]?[^\W_]{0,4}\s*")
+SMALL_CAPITALS = re.compile(r"-SC\d*$|SmallCap", re.IGNORECASE)
 FIRST_WORD = re.compile(r"[^\W_]+(?:-[^\W_]+)*")
+NONBREAKING_HYPHEN = "\N{NON-BREAKING HYPHEN}"
+# Triangles that point to a word. In the font Webdings, they have the codes of digits.
+POINTERS = {*"▶►▸"}
+WEBDINGS_POINTER = "\uf034"
 # Neither has an equivalent in plain Markdown.
 DECORATION = pymupdf.mupdf.FZ_STEXT_UNDERLINE | pymupdf.mupdf.FZ_STEXT_HIGHLIGHT
+BOLD_PRINT = pymupdf.mupdf.FZ_STEXT_BOLD
+CLIPPING = pymupdf.mupdf.FZ_STEXT_CLIPPED
 SUPERSCRIPT = pymupdf.TEXT_FONT_SUPERSCRIPT
 # "Monotype" is a manufacturer, not a style.
 CODE_FONT = re.compile(
@@ -95,6 +111,8 @@ def resolve_hyphen(text: str, following: str, words: Counter[str]) -> str:
     if not before or not after:
         return text
     start, end = before[1], after[0]
+    if start[-1].isdigit() and end[0].isdigit():
+        return text[:-1] + KEPT_HYPHEN + "-"  # "1914-1918"
     joined = words[(start + end).lower()]
     if end in CONJUNCTIONS and not joined:
         return text[:-1] + KEPT_HYPHEN  # "Rechts- und", with a space
@@ -129,6 +147,8 @@ def clean_hyphens(blocks: list[dict], words: Counter[str]) -> None:
                 if SOFT_HYPHEN in body:
                     span["text"] = body.replace(SOFT_HYPHEN, "") + "-" * ends_soft
             last = line["spans"][-1]
+            if last["text"].endswith(KEPT_HYPHEN + "-"):
+                continue
             if last["text"].rstrip().endswith("-") and index + 1 < len(lines):
                 last["text"] = resolve_hyphen(
                     last["text"].rstrip(), line_text(lines[index + 1]), words
@@ -139,11 +159,14 @@ def clean_hyphens(blocks: list[dict], words: Counter[str]) -> None:
 
 
 def drop_overprinted_spaces(blocks: list[dict], raw_blocks: list[dict]) -> None:
-    """Remove spaces without any width on the page. Corrects both forms of the text."""
+    """Remove spaces without any width on the page. Corrects both forms of the text.
+
+    Some files print one on top of each ligature, as in "schritt weise".
+    """
     for block, raw_block in zip(blocks, raw_blocks, strict=True):
         lines = zip(block.get("lines", []), raw_block.get("lines", []), strict=True)
         for line, raw_line in lines:
-            if not is_horizontal(line):
+            if not is_horizontal(line) or not line["spans"]:
                 continue
             chars = [char for span in raw_line["spans"] for char in span["chars"]]
             hidden = {
@@ -151,12 +174,16 @@ def drop_overprinted_spaces(blocks: list[dict], raw_blocks: list[dict]) -> None:
                 for before, char, following in zip(chars, chars[1:], chars[2:])
                 if char["c"] == " "
                 and (
-                    (before["c"].isalpha() and following["c"].islower())
+                    (
+                        before["c"].isalpha()
+                        and (following["c"].islower() or following["c"] == "-")
+                    )
                     or (before["c"] == "-" and following["c"].isalpha())
                 )
                 and char["bbox"][2] - char["bbox"][0] > 0.5
                 and abs(following["bbox"][0] - char["bbox"][0]) < 0.3
             }
+            hidden |= spaces_on_letters(chars, raw_line["spans"][0]["size"])
             if not hidden:
                 continue
             for span, raw_span in zip(line["spans"], raw_line["spans"], strict=True):
@@ -164,6 +191,136 @@ def drop_overprinted_spaces(blocks: list[dict], raw_blocks: list[dict]) -> None:
                     c for c in raw_span["chars"] if id(c) not in hidden
                 ]
                 span["text"] = "".join(c["c"] for c in raw_span["chars"])
+
+
+def spaces_on_letters(chars: list[dict], size: float) -> set[int]:
+    """The spaces within a letter that the next one follows without a gap, by identity."""
+    found = set()
+    end = -inf  # of the letters so far
+    spaces: list[dict] = []
+    for char in chars:
+        if char["c"] == " ":
+            spaces.append(char)
+            continue
+        if abs(char["bbox"][0] - end) < 0.08 * size:
+            found |= {id(s) for s in spaces if s["bbox"][0] < end - 0.1 * size}
+        spaces = []
+        end = max(end, char["bbox"][2])
+    return found
+
+
+def restore_doubled_letters(raw_line: dict) -> bool:
+    """Write the letter after a ligature that MuPDF left out, as in "Gleichheit".
+
+    Returns whether anything has changed.
+    """
+    spans = [span for span in raw_line["spans"] if span["chars"]]
+    changed = False
+    for before, span, after in zip(spans, spans[1:], [*spans[2:], None]):
+        if (
+            not span["chars"]
+            or not span["char_flags"] & BOLD_PRINT
+            or before["char_flags"] & BOLD_PRINT
+            or not all(map(is_ligature_end, span["chars"]))
+        ):
+            continue
+        for key in ("flags", "char_flags"):
+            span[key] = before[key]
+        letter = span["chars"][0]
+        end = letter["bbox"][2]
+        if (
+            after
+            and len(after["chars"]) > 1
+            and after["chars"][0]["c"] == " "
+            and after["chars"][0]["bbox"][0] < letter["bbox"][0] - 0.1 * span["size"]
+        ):  # a space that is printed on top of the ligature
+            end = after["chars"][1]["bbox"][0]
+            after["chars"] = after["chars"][1:]
+        elif after and after["chars"][0]["c"] == " " and len(after["chars"]) == 1:
+            if after["chars"][0].get("synthetic"):
+                end = after["chars"][0]["bbox"][2]
+                after["chars"] = []
+        x0, y0, _, y1 = letter["bbox"]
+        span["chars"].append(letter | {"bbox": (x0, y0, max(end, x0 + 0.1), y1)})
+        changed = True
+    return changed
+
+
+def close_ligatures(blocks: list[dict], raw_blocks: list[dict]) -> None:
+    """Restore the letters after ligatures in both forms of the text."""
+    for line, raw_line in zip(text_lines(blocks), text_lines(raw_blocks), strict=True):
+        if restore_doubled_letters(raw_line):
+            for span, raw_span in zip(line["spans"], raw_line["spans"], strict=True):
+                span["text"] = "".join(c["c"] for c in raw_span["chars"])
+                span["flags"] = raw_span["flags"]
+                span["char_flags"] = raw_span["char_flags"]
+
+
+def is_ligature_end(char: dict) -> bool:
+    return char["c"].isalpha() and char["bbox"][2] - char["bbox"][0] < 0.01
+
+
+def find_pointers(document: pymupdf.Document) -> bool:
+    """Whether triangles in this document point to words, instead of being bullets."""
+    inside = at_start = 0
+    for page in document:
+        blocks = page.get_text("dict", flags=pymupdf.TEXT_PRESERVE_WHITESPACE)["blocks"]
+        for line in text_lines(blocks):
+            before = ""
+            for span in line["spans"]:
+                if is_pointer(span):
+                    inside += bool(before.strip())
+                    at_start += not before.strip()
+                before += span["text"]
+    return inside > at_start
+
+
+def is_pointer(span: dict) -> bool:
+    text = span["text"].strip()
+    webdings = "webdings" in span["font"].lower() and text == WEBDINGS_POINTER
+    return webdings or text in POINTERS
+
+
+def drop_pointers(blocks: list[dict]) -> None:
+    for line in text_lines(blocks):
+        for span in line["spans"]:
+            if is_pointer(span):
+                span["text"] = " "
+
+
+def clean_table_text(raw_blocks: list[dict], *, pointers: bool) -> None:
+    """Correct the letters that pymupdf4llm sorts into the cells of tables."""
+    for line in text_lines(raw_blocks):
+        restore_doubled_letters(line)
+        for span in line["spans"]:
+            chars: list[dict] = []
+            for char in span["chars"]:
+                if chars and is_ligature_end(char):
+                    # On its own, it would count for every cell of the row.
+                    chars[-1] = chars[-1] | {"c": chars[-1]["c"] + char["c"]}
+                else:
+                    chars.append(char)
+            text = "".join(char["c"] for char in chars)
+            if pointers and is_pointer(span | {"text": text}):
+                chars = []
+            span["chars"] = chars
+    return_borrowed_signs(raw_blocks)
+
+
+def mark_gaps(blocks: list[dict], raw_blocks: list[dict]) -> None:
+    """Mark wide spaces, which can separate the cells of a table.
+
+    Between two numbers they always do, which a tab stands for.
+    """
+    for line, raw_line in zip(text_lines(blocks), text_lines(raw_blocks), strict=True):
+        for span, raw_span in zip(line["spans"], raw_line["spans"], strict=True):
+            chars = raw_span["chars"]
+            for before, space, after in zip(chars, chars[1:], chars[2:]):
+                gap = after["bbox"][0] - before["bbox"][2]
+                if space["c"] == " " and gap > 0.6 * span["size"]:
+                    numbers = before["c"].isdigit() and after["c"].isdigit()
+                    space["c"] = "\t" if numbers else WIDE_SPACE
+            span["text"] = "".join(char["c"] for char in chars)
 
 
 def align_flat_lines(blocks: list[dict]) -> None:
@@ -200,6 +357,19 @@ def align_flat_lines(blocks: list[dict]) -> None:
             top = min(other["bbox"][1] for other in beside)
             bottom = max(other["bbox"][3] for other in beside)
             line["bbox"] = (box[0], top, box[2], bottom)
+
+
+def lower_small_capitals(blocks: list[dict]) -> None:
+    """Write "Bismarck" if a font for small capitals draws a "B" and a small "ISMARCK"."""
+    for line in text_lines(blocks):
+        for before, span in zip(line["spans"], line["spans"][1:]):
+            if (
+                SMALL_CAPITALS.search(span["font"])
+                and span["size"] < 0.85 * before["size"]
+                and before["text"][-1:].isupper()
+                and abs(before["origin"][1] - span["origin"][1]) < 0.1
+            ):
+                span["text"] = span["text"].lower()
 
 
 def drop_curved_text(blocks: list[dict]) -> None:
@@ -355,7 +525,25 @@ def drop_empty_spans(blocks: list[dict], raw_blocks: list[dict]) -> None:
 
 
 def drop_white_numbers(blocks: list[dict]) -> None:
-    """Remove white numbers that repeat a visible number on the page."""
+    """Remove white numbers that repeat a visible number on the page.
+
+    Those that belong to a white caption on a photo are visible as well.
+    """
+    white = [
+        span
+        for line in text_lines(blocks)
+        for span in line["spans"]
+        if span["color"] == WHITE and span["text"].strip()
+    ]
+
+    def is_in_caption(number: dict) -> bool:
+        return any(
+            span is not number
+            and abs(span["origin"][1] - number["origin"][1]) < 0.5
+            and abs(span["bbox"][0] - number["bbox"][2]) < 0.1 * number["size"]
+            for span in white
+        )
+
     visible = {
         number
         for line in text_lines(blocks)
@@ -367,7 +555,9 @@ def drop_white_numbers(blocks: list[dict]) -> None:
         line["spans"] = [
             span
             for span in line["spans"]
-            if span["color"] != WHITE or span["text"].strip() not in visible
+            if span["color"] != WHITE
+            or span["text"].strip() not in visible
+            or is_in_caption(span)
         ]
 
 
@@ -612,11 +802,56 @@ def mark_code(blocks: list[dict]) -> None:
                 span["flags"] |= pymupdf.TEXT_FONT_MONOSPACED
 
 
+def span_text(span: dict) -> str:
+    return "".join(c["c"] for c in span["chars"]) if "chars" in span else span["text"]
+
+
+def clear_false_bold(blocks: list[dict]) -> None:
+    """Text that also cuts out a picture is printed once, but MuPDF finds it twice."""
+    for line in text_lines(blocks):
+        for span in line["spans"]:
+            if (
+                span["char_flags"] & CLIPPING
+                and not span["flags"] & pymupdf.TEXT_FONT_BOLD
+            ):
+                span["char_flags"] &= ~BOLD_PRINT
+
+
+def return_borrowed_signs(blocks: list[dict]) -> None:
+    """Let a sign from a typewriter font in ordinary text look like its neighbours."""
+    for line in text_lines(blocks):
+        spans = [span for span in line["spans"] if span_text(span).strip()]
+        ordinary = [
+            span
+            for span in spans
+            if not span["flags"] & pymupdf.TEXT_FONT_MONOSPACED
+            and re.search(r"\w", span_text(span))
+        ]
+        for index, span in enumerate(spans):
+            if NONBREAKING_HYPHEN in span_text(span):
+                for char in span.get("chars", []):
+                    char["c"] = char["c"].replace(NONBREAKING_HYPHEN, "-")
+                if "text" in span:
+                    text = span["text"].replace(NONBREAKING_HYPHEN, "-")
+                    if index + 1 == len(spans) and text.rstrip().endswith("-"):
+                        text = text.rstrip()[:-1] + KEPT_HYPHEN + "-"
+                    span["text"] = text
+            if (
+                ordinary
+                and span["flags"] & pymupdf.TEXT_FONT_MONOSPACED
+                and not re.search(r"\w", span_text(span))
+            ):
+                near = spans[index - 1] if index else spans[1]
+                if near in ordinary:
+                    for key in ("font", "flags", "char_flags"):
+                        span[key] = near[key]
+
+
 # --- Spans ------------------------------------------------------------------------
 
 
-def merge_spans(blocks: list[dict]) -> None:
-    """Join spans that differ only in underlining or highlighting.
+def merge_spans(blocks: list[dict], *, keep_details: bool) -> None:
+    """Join spans that differ only in underlining, highlighting or color.
 
     Joining them in their given order also keeps the letters of a ligature together.
     """
@@ -632,6 +867,7 @@ def merge_spans(blocks: list[dict]) -> None:
                     previous[key] == span[key]
                     for key in ("font", "flags", "char_flags")
                 )
+                and (not keep_details or previous["color"] == span["color"])
                 and abs(previous["size"] - span["size"]) < 0.1
                 and span["bbox"][0] - previous["bbox"][2] < 0.5 * span["size"]
                 and span["bbox"][0] >= previous["bbox"][0]
@@ -654,9 +890,15 @@ def clean_blocks(
     raw_blocks: list[dict],
     words: Counter[str],
     slashes: list[pymupdf.Rect],
+    *,
+    pointers: bool,
+    keep_details: bool,
 ) -> None:
+    close_ligatures(blocks, raw_blocks)
     drop_overprinted_spaces(blocks, raw_blocks)
     write_slashes(blocks, raw_blocks, slashes)
+    if keep_details:
+        mark_gaps(blocks, raw_blocks)
     drop_empty_spans(blocks, raw_blocks)
     open_gaps(blocks, raw_blocks)
     use_letter_origins(blocks, raw_blocks)
@@ -664,30 +906,59 @@ def clean_blocks(
     place_note_numbers(blocks, raw_blocks)
     drop_white_numbers(blocks)
     drop_curved_text(blocks)
+    lower_small_capitals(blocks)
     remove_empty_lines(blocks)
+    clear_false_bold(blocks)
     mark_code(blocks)
+    return_borrowed_signs(blocks)
+    if pointers:
+        drop_pointers(blocks)
     align_flat_lines(blocks)
     clear_false_superscripts(blocks)
     mark_superscripts(blocks)
     mark_subscripts(blocks)
-    merge_spans(blocks)
+    merge_spans(blocks, keep_details=keep_details)
     clean_hyphens(blocks, words)
 
 
 @contextlib.contextmanager
-def corrected_text(document: pymupdf.Document) -> Iterator[None]:
-    """Let pymupdf4llm see corrected text while this context is active."""
-    words = count_words(document)
+def corrected_text(
+    document: pymupdf.Document, words: Counter[str], *, keep_details: bool = False
+) -> Iterator[None]:
+    """Let pymupdf4llm see corrected text while this context is active.
+
+    The words are those that count_words() finds in the document. If the details are
+    kept, a change of color starts a new span, and wide gaps between numbers are tabs.
+    """
+    pointers = find_pointers(document)
     extract = pymupdf.TextPage.extractDICT
+    extract_letters = pymupdf.TextPage.extractRAWDICT
     slashes = cache(lambda number: drawn_slashes(document[number]))
 
     def extract_corrected(textpage, *args, **kwargs) -> dict:
         page = extract(textpage, *args, **kwargs)
-        raw_blocks = textpage.extractRAWDICT()["blocks"]
+        raw_blocks = extract_letters(textpage)["blocks"]
         number = getattr(getattr(textpage, "parent", None), "number", None)
         found = [] if number is None else slashes(number)
-        clean_blocks(page["blocks"], raw_blocks, words, found)
+        clean_blocks(
+            page["blocks"],
+            raw_blocks,
+            words,
+            found,
+            pointers=pointers,
+            keep_details=keep_details,
+        )
         return page
 
-    with mock.patch.object(pymupdf.TextPage, "extractDICT", extract_corrected):
+    def extract_letters_corrected(textpage, *args, **kwargs) -> dict:
+        page = extract_letters(textpage, *args, **kwargs)
+        clean_table_text(page["blocks"], pointers=pointers)
+        return page
+
+    with (
+        mock.patch.object(pymupdf.TextPage, "extractDICT", extract_corrected),
+        mock.patch.object(
+            pymupdf.TextPage, "extractRAWDICT", extract_letters_corrected
+        ),
+    ):
         yield

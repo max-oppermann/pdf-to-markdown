@@ -16,6 +16,8 @@ paste into LLM context windows.
 - Writes displayed equations as LaTeX, and marks indices and exponents in the text.
 - Finds slashes that are only drawn as shapes, so that `100 km/hour` stays that way.
 - Keeps program code in code blocks, with its lines and indentation.
+- Separates the main text of heavily illustrated textbooks from the boxes, captions and
+  maps around it.
 - Repairs characters that the PDF's fonts fail to identify, such as `e�forts`,
   `speci��c` or `Stra�e`, or identify wrongly, such as `signi!cant`.
 - Reads scanned pages with RapidOCR, which runs locally.
@@ -108,6 +110,27 @@ In a scan, the whole page is one image, and layout analysis cannot tell where a 
 ends. A scanned page with a figure is therefore saved as a whole, to be cropped by hand. A
 PDF made from an EPUB gives much better results.
 
+### Books with boxes beside the text
+
+Some textbooks surround their text with biographies, sources, definitions, photos and
+maps, which can fill whole pages in the middle of a sentence. If such a book sets the
+main text and the text around it in two different typefaces, the converter notices and
+arranges the pages by itself. No option is needed:
+
+```markdown
+The main text runs on without interruption, also across pages full of boxes.
+
+> **Theobald von Bethmann Hollweg (1856-1921)**
+>
+> Each box follows as a block quote behind the paragraph that it interrupts.
+
+[035 Numbered captions stand in brackets.]
+```
+
+A term that a box explains is bold there. Running heads, page numbers and unreadable
+labels of maps are left out. Timelines and lists of figures become tables, but those that
+are part of a drawing, such as an organisation chart, are not included.
+
 ### Flashcards with images
 
 A text file for Anki can use the images by name, in any field:
@@ -185,6 +208,14 @@ Other PDFs name their glyphs correctly (`f_i`) but map them to the wrong text, s
 ligature comes out as punctuation: `signi!cant`, `di#cult`, `$ag`. Where a font's
 map gives a glyph back its own code, the converter uses the glyph's name instead.
 
+If the same letter follows a ligature, as in `Gleichheit` or `Schifffahrt`, MuPDF can
+take it for a double print and drop it. The converter puts it back. Some files also print
+a space on top of each ligature, which would give `schritt weise` or `Offi ziere`. That
+space is removed.
+
+Names in small capitals, such as those of ships, can be unreadable altogether. OCR then
+reads them as well, and they come out in ordinary letters: `Gorch Fock`.
+
 A few fonts for mathematics even name their glyphs wrongly, so that `2.5 • 10` comes out
 as `2.5 i 10`. A letter that is drawn as a filled circle is therefore read as `•`.
 
@@ -209,6 +240,15 @@ text that layout analysis takes for a page footer is kept.
 Text inside pictures is kept only where it is useful: boxes with whole sentences become
 paragraphs, and the labels of a diagram become one line, `[Text in figure: ...]`. Labels
 read by OCR and photo credits are left out.
+
+Markdown counts a list on from its first number, so the points 1, 2 and 8 of a shortened
+source would be shown as 1, 2 and 3, and the endnotes after a gap would all be wrong. Such
+numbers are written as `8\.`, which looks the same but is left alone. A note that starts
+with `*` is protected in the same way.
+
+Small arrows that point to an explanation elsewhere in the book are removed. Dots that
+lead to a page number are left out in tables, and written as `…` in the lists of contents
+of books with boxes.
 
 A bullet symbol that comes out as a letter, as in `- r Text`, is removed.
 

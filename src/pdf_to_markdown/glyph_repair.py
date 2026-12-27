@@ -11,6 +11,10 @@ glyphs are affected differs from file to file, so instead of guessing we look:
 4. Add the winner to the font's ToUnicode map. All later extraction (text,
    tables, words hyphenated across lines) then sees the right letters.
 
+Names in small capitals can have several unreadable glyphs in a row. Each of them is one
+letter then, and fonts usually store them in the order of the alphabet, which fills in
+the ones that OCR misreads.
+
 Readable text is never changed, and a glyph without a clear answer stays as it is.
 """
 
@@ -21,6 +25,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
+from string import ascii_uppercase
 from typing import NamedTuple
 
 import pymupdf
@@ -35,12 +40,15 @@ MIN_VOTE_SHARE = 2 / 3
 # A font with more letters than this is for text. In others, a letter can be a symbol.
 MAX_LETTERS_OF_SYMBOL_FONT = 5
 DISC_SAMPLES = 3
+MIN_ALPHABET = 5  # small capitals that stand in the order of the alphabet
 # A single glyph that stands for several letters is always a typographic ligature.
 LIGATURES = {
     *("ff", "fi", "fl", "ffi", "ffl", "ft", "fft", "fb", "ffb", "fh", "ffh"),
     *("fj", "ffj", "fk", "ffk", "tt", "ti", "tti", "tf", "ttf", "ct", "st"),
     *("ch", "ck", "Th", "Qu"),
 }
+# Fonts that consist of pictures, such as arrows, so that no letters are missing.
+PICTURE_FONT = re.compile(r"(web|wing)dings|dingbats")
 BASE_FLAGS = pymupdf.TEXT_PRESERVE_LIGATURES | pymupdf.TEXT_PRESERVE_WHITESPACE
 # With this flag, MuPDF returns the raw character code of an unmapped glyph.
 CODE_FLAGS = BASE_FLAGS | pymupdf.TEXT_CID_FOR_UNKNOWN_UNICODE
@@ -126,7 +134,8 @@ def page_characters(page: pymupdf.Page) -> dict[Origin, str]:
     return {
         origin: char
         for _box, line in page_lines(page, BASE_FLAGS)
-        for char, _font, origin, _width in line
+        for char, font, origin, _width in line
+        if not PICTURE_FONT.search(font)
     }
 
 
@@ -286,6 +295,10 @@ def line_words(
     words: list[list[Glyph]] = [[]]
     after_unreadable = False
     for index, (char, font, origin, width) in enumerate(line):
+        if PICTURE_FONT.search(font):
+            words.append([])
+            after_unreadable = False
+            continue
         shares_position = index + 1 < len(line) and line[index + 1][2] == origin
         if after_unreadable and (shares_position or width == 0):
             continue  # the rest of a glyph that is mapped to several characters
@@ -315,7 +328,11 @@ def render_upright(page: pymupdf.Page, clip: pymupdf.Rect) -> pymupdf.Pixmap:
 
 
 def word_pattern(word: list[Glyph]) -> tuple[re.Pattern[str], list[GlyphKey]] | None:
-    """A pattern that finds the word in OCR text and captures its gaps."""
+    """A pattern that finds the word in OCR text and captures its gaps.
+
+    Several gaps in a row are only clear if each stands for a single letter. That is so
+    in the small capitals of a name, where all of them look like capitals.
+    """
 
     def is_edge(glyph: Glyph) -> bool:
         return glyph.key is None and not glyph.char.isalnum()
@@ -324,15 +341,21 @@ def word_pattern(word: list[Glyph]) -> tuple[re.Pattern[str], list[GlyphKey]] | 
         word = word[1:]
     while word and is_edge(word[-1]):
         word = word[:-1]
-    if sum(glyph.key is None and glyph.char.isalnum() for glyph in word) < 2:
+    in_a_row = has_small_capitals(word)
+    if len(word) < (4 if in_a_row else 2) or (
+        sum(glyph.key is None and glyph.char.isalnum() for glyph in word)
+        < (1 if in_a_row else 2)
+    ):
         return None  # too little context, for example a bullet
-    if any(a.key and b.key for a, b in zip(word, word[1:])):
-        return None  # unclear where one gap ends and the next begins
-    pattern = "".join(
-        r"(\S{1,3}?)" if glyph.key else re.escape(glyph.char) for glyph in word
-    )
+    gap = r"([^\W\d_])" if in_a_row else r"(\S{1,3}?)"
+    pattern = "".join(gap if glyph.key else re.escape(glyph.char) for glyph in word)
     keys = [glyph.key for glyph in word if glyph.key]
     return re.compile(rf"(?<!\w){pattern}(?!\w)"), keys
+
+
+def has_small_capitals(word: list[Glyph]) -> bool:
+    """Whether several unreadable glyphs stand in a row, which ligatures do not."""
+    return any(a.key and b.key for a, b in zip(word, word[1:]))
 
 
 def learn_glyphs(
@@ -340,6 +363,7 @@ def learn_glyphs(
     fonts: dict[str, list[Font]],
 ) -> dict[GlyphKey, str]:
     votes: dict[GlyphKey, Counter[str]] = defaultdict(Counter)
+    small: dict[GlyphKey, Counter[str]] = defaultdict(Counter)  # small capitals
     readable: dict[str, set[str]] = defaultdict(set)
     for page in document:
         normal = page_characters(page)
@@ -349,31 +373,91 @@ def learn_glyphs(
             for char, font, origin, _width in line:
                 if not is_unreadable(normal.get(origin, BAD_UNICODE)):
                     readable[font].add(char)
-            patterns = [
-                found
-                for word in line_words(line, normal, fonts)
-                if (found := word_pattern(word))
-                and any(
-                    key.code >= 0 and votes[key].total() < ENOUGH_VOTES
+            patterns = []
+            for word in line_words(line, normal, fonts):
+                counts = small if has_small_capitals(word) else votes
+                found = word_pattern(word)
+                if found and any(
+                    key.code >= 0 and counts[key].total() < ENOUGH_VOTES
                     for key in found[1]
-                )
-            ]
+                ):
+                    patterns.append((*found, counts))
             if not patterns:
                 continue
             # Margins keep edge letters intact without reaching the next line.
             clip = box + (-4, -1, 4, 1)
             text = expand_ligatures(read_text(render_upright(page, clip)))
-            for pattern, keys in patterns:
+            for pattern, keys, counts in patterns:
                 answers = {match.groups() for match in pattern.finditer(text)}
                 if len(answers) == 1:
-                    for key, answer in zip(keys, answers.pop()):
-                        votes[key][answer] += 1
+                    answer_parts = answers.pop()
+                    if counts is small:
+                        # OCR takes some of them for lower case letters.
+                        capitals = sum(map(str.isupper, answer_parts))
+                        if capitals < 0.5 * len(answer_parts):
+                            continue
+                        answer_parts = [part.upper() for part in answer_parts]
+                    for key, answer in zip(keys, answer_parts):
+                        counts[key][answer] += 1
 
-    return {
+    learned = {
         key: answer
         for key, counter in votes.items()
         if (answer := elect(counter, readable[key.font])) is not None
     }
+    return share_glyphs({**elect_small_capitals(small, readable), **learned})
+
+
+def share_glyphs(learned: dict[GlyphKey, str]) -> dict[GlyphKey, str]:
+    """Let the subsets of a font learn from each other, if they use the same codes."""
+    subsets: dict[str, dict[str, dict[int, str]]] = defaultdict(dict)
+    for (font, code), text in learned.items():
+        _, _, name = font.rpartition("+")
+        subsets[name].setdefault(font, {})[code] = text
+    result = dict(learned)
+    for fonts in subsets.values():
+        for font, own in fonts.items():
+            for other in fonts.values():
+                shared = own.keys() & other.keys()
+                if len(shared) >= 2 and all(own[c] == other[c] for c in shared):
+                    for code in other.keys() - own.keys():
+                        result.setdefault(GlyphKey(font, code), other[code])
+    return result
+
+
+def elect_small_capitals(
+    votes: dict[GlyphKey, Counter[str]], readable: dict[str, set[str]]
+) -> dict[GlyphKey, str]:
+    """The lower case letters behind small capitals, as text usually has them.
+
+    They look like the capitals of the font, but are glyphs of their own.
+    """
+    answers: dict[str, dict[GlyphKey, str]] = defaultdict(dict)
+    for key, counter in votes.items():
+        if not counter:
+            continue
+        answer, count = counter.most_common(1)[0]
+        if key.code >= 0 and count / counter.total() >= MIN_VOTE_SHARE:
+            answers[key.font][key] = answer
+    result = {}
+    for font, found in answers.items():
+        doubles = sum(answer in readable[font] for answer in found.values())
+        if doubles < 0.5 * len(found):
+            continue  # just capitals that are unreadable
+        # Fonts usually store them from A to Z, which gives those that OCR misread.
+        shifts = Counter(key.code - ord(answer) for key, answer in found.items())
+        shift, fitting = shifts.most_common(1)[0]
+        if fitting >= MIN_ALPHABET and fitting > 0.7 * len(found):
+            for letter in ascii_uppercase:
+                key = GlyphKey(font, ord(letter) + shift)
+                found.pop(key, None)
+                result[key] = letter.lower()
+        for key, answer in found.items():
+            rivals = [k for k, other in found.items() if other == answer]
+            if answer.lower() not in {v for k, v in result.items() if k.font == font}:
+                if key == max(rivals, key=lambda k: votes[k][answer]):
+                    result[key] = answer.lower()
+    return result
 
 
 def elect(votes: Counter[str], readable: set[str]) -> str | None:
@@ -461,7 +545,8 @@ def standard_encoding_repairs(document: pymupdf.Document, font: Font) -> dict[in
     """Codes that the map calls unknown or a soft hyphen, against the encoding.
 
     WinAnsiEncoding says which character each code draws, so the map must not turn
-    a period into U+FFFD or a visible hyphen into an invisible one.
+    a period into U+FFFD or a visible hyphen into an invisible one. In a font for small
+    capitals, it must not turn some capitals into small letters, and others not.
     """
     if document.xref_get_key(font.xref, "Encoding") != ("name", "/WinAnsiEncoding"):
         return {}
@@ -469,6 +554,11 @@ def standard_encoding_repairs(document: pymupdf.Document, font: Font) -> dict[in
     for code, text in font.mapping.items():
         if 0x20 < code < 0x7F and text in (BAD_UNICODE, "\N{SOFT HYPHEN}"):
             repairs[code] = chr(code)
+    capitals = [chr(code) for code in font.mapping if 0x41 <= code <= 0x5A]
+    if len({font.mapping[ord(c)].isupper() for c in capitals}) == 2 and all(
+        font.mapping[ord(c)].upper() == c for c in capitals
+    ):
+        repairs |= {ord(c): c for c in capitals if font.mapping[ord(c)] != c}
     return repairs
 
 

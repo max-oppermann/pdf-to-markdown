@@ -12,10 +12,13 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 import pymupdf
 import pymupdf4llm
+from pymupdf4llm.helpers import document_layout
 from pymupdf4llm.ocr import OCRMode
+from pymupdf4llm.ocr.analyze_page import is_ocr_span
 
 from . import ocr
 from .chapters import Chapter, chapters_markdown, find_chapters, find_endnotes, plain
@@ -30,12 +33,24 @@ from .figures import (
     without_images,
 )
 from .glyph_repair import BAD_UNICODE, BASE_FLAGS, expand_ligatures, repair_glyphs
+from .image_data import images_left_out
+from .list_numbers import protect_list_numbers
 from .notes import text_taken_for_footers, tidy_footnotes
 from .paragraphs import join_split_paragraphs, tidy_picture_text
 from .printed_contents import printed_outline
-from .text_layer import corrected_text, finish_hyphens, finish_subscripts
+from .sidebars import arranged_pages, has_markers, join_streams, join_texts
+from .streams import DOTS, find_streams, readable_text
+from .text_layer import (
+    WORD,
+    corrected_text,
+    count_words,
+    finish_hyphens,
+    finish_subscripts,
+)
 
+TABLE_START = ("|", "> |")  # also within a block quote
 MAX_UNREADABLE_SHARE = 0.1
+FLAGS_FOR_STYLE = BASE_FLAGS | pymupdf.TEXT_COLLECT_STYLES
 OMITTED_PICTURE_PATTERN = re.compile(
     r"^\*\*==> picture \[[^\n]*\] intentionally omitted <==\*\*\s*$",
     re.MULTILINE,
@@ -199,9 +214,17 @@ def compact_markdown(markdown: str) -> str:
     lines = markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     compacted: list[str] = []
     blank_count = 0
+    in_code = False
 
     for line in lines:
         clean_line = line.rstrip()
+        in_code ^= clean_line.startswith("```")
+        if not in_code:
+            if clean_line.startswith(TABLE_START):  # dots that lead to a page number
+                clean_line = DOTS.sub(" ", clean_line)
+                clean_line = re.sub(r"(<br>)+(?=\|)|(?<=\|)(<br>)+", "", clean_line)
+                clean_line = re.sub(r"(\|_[^_|]+_)(?=\(\w)", r"\1 ", clean_line)
+            clean_line = re.sub(r"(?<=\S) {2,}(?=\S)", " ", clean_line)
         if clean_line:
             blank_count = 0
             compacted.append(clean_line)
@@ -211,7 +234,44 @@ def compact_markdown(markdown: str) -> str:
         if blank_count <= 2:
             compacted.append("")
 
-    return "\n".join(compacted).strip() + "\n"
+    result = protect_list_numbers(join_words_in_tables(compacted))
+    return "\n".join(result).strip() + "\n"
+
+
+def join_words_in_tables(lines: list[str]) -> list[str]:
+    """Join the words that a table has on two lines, or even in two of its rows."""
+    split_word = re.compile(r"[^\W\d_]-(<br>|\|$)")
+    tables = [line for line in lines if line.startswith(TABLE_START)]
+    if not any(map(split_word.search, tables)):
+        return lines
+    words = Counter(word.lower() for line in lines for word in WORD.findall(line))
+    result: list[str] = []
+    for line in lines:
+        above = result[-1] if result else ""
+        rest = re.fullmatch(
+            r"(?:> )?\|+([^\W\d_][^|]*)\|", line
+        )  # only in the last column
+        if rest and line.count("|") == above.count("|") > 2:
+            last = above.split("|")[-2]
+            in_brackets = last.count("(") > last.count(")") and ")" in rest[1]
+            if in_brackets or (rest[1][0].islower() and re.search(r"[^\W\d_]-$", last)):
+                result[-1] = join_texts(above[:-1], rest[1], words) + "|"
+                continue
+        if line.startswith(TABLE_START):
+            cells = line.split("|")
+            for number, cell in enumerate(cells):
+                first, *others = cell.split("<br>")
+                for other in others:
+                    if re.search(r"<[^<>]*[^\W\d_]-$", first):
+                        first += other  # a name in code, such as <create-item>
+                    elif re.search(r"[^\W\d_]-$", first) and other[:1].islower():
+                        first = join_texts(first, other, words)
+                    else:
+                        first += "<br>" + other
+                cells[number] = first
+            line = "|".join(cells)
+        result.append(line)
+    return result
 
 
 def has_substantive_text(markdown: str) -> bool:
@@ -244,6 +304,15 @@ def add_frontmatter(
     return frontmatter + markdown
 
 
+make_ocr_decision = document_layout.make_ocr_decision
+
+
+def join_paragraphs(markdown: str) -> str:
+    if has_markers(markdown):
+        return join_streams(markdown)
+    return join_split_paragraphs(markdown)
+
+
 def convert_pdf_pages(
     pdf_path: Path,
     *,
@@ -255,14 +324,34 @@ def convert_pdf_pages(
     """The Markdown of each page."""
     ocr_pages: dict[int, str] = {}  # with the text that the page had before
 
+    def needs_ocr(page: pymupdf.Page, text: str) -> bool:
+        if streams and readable_text(page, streams):
+            return False  # what cannot be read are the labels of maps
+        garbled = text.count(BAD_UNICODE) > MAX_UNREADABLE_SHARE * len(text)
+        return garbled or not has_substantive_text(text)
+
     def ocr_page_without_text(page: pymupdf.Page, **options) -> None:
         # Pages with text of their own can still contain figures. Reading those
         # would add stray labels and headings to the note.
         text = page.get_text(flags=BASE_FLAGS)
-        garbled = text.count(BAD_UNICODE) > MAX_UNREADABLE_SHARE * len(text)
-        if garbled or not has_substantive_text(text):
+        if needs_ocr(page, text):
             ocr_pages[page.number] = plain(text)
             ocr.ocr_page(page, **options)
+
+    def decide_ocr(page: pymupdf.Page, mode: OCRMode) -> tuple[bool, int, bool]:
+        # Deciding takes long on a page with photos, and ocr_page_without_text() does
+        # nothing on a page with text of its own.
+        spans = [
+            span
+            for block in page.get_text("dict", flags=FLAGS_FOR_STYLE)["blocks"]
+            for line in block.get("lines", [])
+            for span in line["spans"]
+            if span["text"].strip()
+        ]
+        visible = " ".join(span["text"] for span in spans if not is_ocr_span(span))
+        if mode == OCRMode.SELECT_KEEP_OLD and not needs_ocr(page, visible):
+            return False, 0, False
+        return make_ocr_decision(page, mode)
 
     def tidy(number: int, markdown: str) -> str:
         markdown = tidy_picture_text(markdown, ocr=number in ocr_pages)
@@ -279,7 +368,13 @@ def convert_pdf_pages(
         if figures:
             figures.cutouts.clear()
         forced = ocr_mode == OCRMode.FORCE_DROP_OLD
-        with corrected_text(document):
+        words = count_words(document)
+        with (
+            images_left_out(),
+            mock.patch.object(document_layout, "make_ocr_decision", decide_ocr),
+            corrected_text(document, words, keep_details=streams is not None),
+            arranged_pages(streams, words) as arranged,
+        ):
             chunks = pymupdf4llm.to_markdown(
                 document,
                 embed_images=False,
@@ -311,6 +406,12 @@ def convert_pdf_pages(
                 chunk["text"],
                 readable=readable,
             )
+            if markers := arranged.get(page.number):
+                edits += [
+                    (box["pos"][0], box["pos"][0], marker)
+                    for box, marker in zip(chunk["page_boxes"], markers, strict=True)
+                    if box["pos"][0] < box["pos"][1]
+                ]
             chunk["text"] = apply_edits(chunk["text"], edits)
         texts = [chunk["text"] for chunk in chunks]
         if not keep_page_headers:
@@ -324,6 +425,7 @@ def convert_pdf_pages(
         if repair.glyphs:
             found = ", ".join(sorted(set(repair.glyphs.values())))
             print(f"Repaired unreadable glyphs: {found}")
+        streams = find_streams(document)
 
         if force_ocr:
             pages = extract(document, OCRMode.FORCE_DROP_OLD)
@@ -466,7 +568,7 @@ def write_chapters(pdf_path: Path, target_dir: Path, args: argparse.Namespace) -
     pages = convert_with_options(pdf_path, args, figures)
     folder.mkdir(exist_ok=True)
     markdowns = [
-        join_split_paragraphs(markdown)
+        join_paragraphs(markdown)
         for markdown in chapters_markdown(chapters, pages, book.endnotes)
     ]
     warn_about_unreadable("".join(markdowns))
@@ -509,7 +611,7 @@ def run(argv: list[str] | None = None) -> int:
 
     figures = Figures(pdf_path, pdf_path.stem) if args.images else None
     pages = convert_with_options(pdf_path, args, figures)
-    markdown = join_split_paragraphs("".join(pages))
+    markdown = join_paragraphs("".join(pages))
     warn_about_unreadable(markdown)
     markdown = add_frontmatter(compact_markdown(markdown), pdf_path)
     write_then_move(markdown, source_dir, destination)
