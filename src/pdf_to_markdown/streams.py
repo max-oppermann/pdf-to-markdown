@@ -23,6 +23,7 @@ from .text_layer import (
 
 MIN_SIDE_SHARE = 0.2  # of the text that is set in either of the two typefaces
 MIN_SIDE_PAGES = 0.2
+WIDEST_SPACE = 1.2  # in a justified line, by its size. Columns are further apart.
 MIN_REPEATS = 3  # of a running head
 MIN_PAGE_NUMBERS = 10
 MIN_CAPTIONS = 20
@@ -33,6 +34,7 @@ LIKELY_WORD = re.compile(r"(?!.*[^aeiouyäöüAEIOUÄÖÜ]{9})[A-ZÄÖÜ]?[a-zä
 PAGE_NUMBER = re.compile(r"\d{1,4}|[ivxlc]+", re.IGNORECASE)
 ENUMERATOR = re.compile(r"(?:[–—•-]|\d{1,2}[.)]|[a-z]\))\s")
 # Numbers of more than three digits have a thin space, as in "367 000".
+NUMBER_OR_DATE = re.compile(r"[\d\s.,/–-]+(?:[A-ZÄÖÜ][a-zäöü]{2,8})?")
 CAPTION_NUMBER = re.compile(r"\d{3}(?:\s?[/–-]\s?\d{3})*(?=[ \t]*$|[ \t]+\S)")
 STYLE_WORDS = re.compile(
     r"^[A-Z]{6}\+|-?(Bold|Italic|Oblique|Roman|Regular|Medium|Light)|-SC\d+"
@@ -124,6 +126,15 @@ def is_enumerator(parts: list[dict]) -> bool:
     return bool(ENUMERATOR.fullmatch(f"{text} "))
 
 
+def widest_space(parts: list[dict]) -> float:
+    """How far the next part of a line can be from these ones, by its size."""
+    if is_enumerator(parts):
+        return 3
+    text = " ".join(line_text(part).strip() for part in parts)
+    # Numbers and dates are often cells of a table.
+    return 1 if NUMBER_OR_DATE.fullmatch(text) else WIDEST_SPACE
+
+
 def is_margin_number(part: dict, before: dict) -> bool:
     """A page number that stands right beside a line of text."""
     span, other = part["spans"][0], before["spans"][-1]
@@ -151,7 +162,7 @@ def read_lines(blocks: list[dict]) -> list[Line]:
                 and (
                     DOTS.match(line_text(part))
                     or part["bbox"][0] - max(other["bbox"][2] for other in above)
-                    < part["spans"][0]["size"] * (3 if is_enumerator(above) else 1)
+                    < part["spans"][0]["size"] * widest_space(above)
                 )
             ):
                 rows[-1].append(part)
@@ -308,11 +319,43 @@ def find_streams(
 
     A scan comes with its vocabulary, the words that OCR has read in it.
     """
-    scanned = vocabulary is not None
     flags = pymupdf.TEXT_PRESERVE_WHITESPACE
     pages = [
         read_lines(page.get_text("dict", flags=flags)["blocks"]) for page in document
     ]
+    streams = find_typefaces(pages, scanned=vocabulary is not None)
+    if streams is None:
+        return None
+    streams.vocabulary = vocabulary or Counter()
+    colors = Counter(l.color for ls in pages for l in ls if streams.is_side(l))
+    streams.color = colors.most_common(1)[0][0]
+
+    captions = indents = 0
+    for lines in pages:
+        captions += sum(
+            bool(CAPTION_NUMBER.match(line.text))
+            for line in lines
+            if streams.is_main(line) or streams.is_side(line)
+        )
+        body = [line for line in lines if streams.is_main(line)]
+        indents += sum(
+            above.block == line.block and 4 < above.left - line.left < 25
+            for above, line in zip(body, body[1:])
+        )
+    streams.indented = indents > len(pages) / 4
+    streams.has_captions = captions >= MIN_CAPTIONS
+    heads_by_page = learn_running_heads(streams, document, pages)
+    if streams.scanned:
+        measure_text(streams, pages)
+    learn_heading_sizes(streams, pages)
+    streams.sections = find_sections(streams, heads_by_page)
+    for _, title, number in document.get_toc():
+        streams.outline.setdefault(number - 1, set()).add(plain(title))
+    return streams
+
+
+def find_typefaces(pages: list[list[Line]], *, scanned: bool) -> Streams | None:
+    """The two typefaces, if enough pages have text in both."""
     sizes: Counter[Style] = Counter()
     for line in (line for lines in pages for line in lines):
         sizes[line.style] += letters(line.text)
@@ -323,9 +366,9 @@ def find_streams(
     count, side = max(others, default=(0, main))
     if count < MIN_SIDE_SHARE * (count + sizes[main]):
         return None
-
+    if side.size > main.size:  # The boxes can have more text, but in smaller letters.
+        main, side = side, main
     streams = Streams(main, side, False, False, set(), set(), {}, scanned=scanned)
-    streams.vocabulary = vocabulary or Counter()
     streams.largest = max(
         style.size for style in sizes if style.family in (main.family, side.family)
     )
@@ -334,58 +377,58 @@ def find_streams(
         sum(map(streams.is_main, lines)) >= 5 and sum(map(streams.is_side, lines)) >= 2
         for lines in pages
     )
-    if both < MIN_SIDE_PAGES * len(pages):
-        return None
+    return streams if both >= MIN_SIDE_PAGES * len(pages) else None
 
-    colors = Counter(l.color for ls in pages for l in ls if streams.is_side(l))
-    streams.color = colors.most_common(1)[0][0]
+
+def learn_running_heads(
+    streams: Streams, document: pymupdf.Document, pages: list[list[Line]]
+) -> dict[int, list[Line]]:
+    """Learn where running heads and page numbers stand.
+
+    Returns the lines at the top of each page that can be running heads.
+    """
     heads: Counter[tuple] = Counter()
     numbers: Counter[tuple] = Counter()
-    heads_by_page: dict[int, list[Line]] = {}
-    captions = indents = 0
+    by_page: dict[int, list[Line]] = {}
     for page, lines in zip(document, pages, strict=True):
         for line in lines:
             if streams.is_main(line) or streams.is_side(line):
-                captions += bool(CAPTION_NUMBER.match(line.text))
-            elif PAGE_NUMBER.fullmatch(line.text):
+                continue
+            if PAGE_NUMBER.fullmatch(line.text):
                 numbers[line.style, round(line.base / 3)] += 1
             elif line.area.y1 < 0.1 * page.rect.height:
                 heads[line.style, round(line.base / 3), line.text] += 1
-                heads_by_page.setdefault(page.number, []).append(line)
-        body = [line for line in lines if streams.is_main(line)]
-        indents += sum(
-            above.block == line.block and 4 < above.left - line.left < 25
-            for above, line in zip(body, body[1:])
-        )
-    if scanned:  # OCR reads the white titles above the text differently every time
-        tops = [
-            min(l.area.y0 for l in ls if streams.is_main(l))
-            for ls in pages
-            if any(map(streams.is_main, ls))
-        ]
-        streams.text_top = sorted(tops)[len(tops) // 20] - 0.8 * main.size
-        lefts = sorted(l.left for ls in pages for l in ls if streams.is_main(l))
-        rights = sorted(l.right for ls in pages for l in ls if streams.is_main(l))
-        streams.text_sides = lefts[len(lefts) // 50], rights[-len(rights) // 50]
-    streams.indented = indents > len(pages) / 4
-    streams.has_captions = captions >= MIN_CAPTIONS
+                by_page.setdefault(page.number, []).append(line)
     # One that occurs only once, as in an appendix, still has the place of the others.
     for (style, height, text), count in heads.items():
         if count >= MIN_REPEATS:
             streams.running_heads |= {(style, height + n) for n in (-1, 0, 1)}
             streams.head_texts.add(text)
             streams.lowest_head = max(streams.lowest_head, 3 * height)
-    # A few headings of the same kind can be set in a slightly different size.
+    streams.page_numbers = {k for k, n in numbers.items() if n >= MIN_PAGE_NUMBERS}
+    return by_page
+
+
+def measure_text(streams: Streams, pages: list[list[Line]]) -> None:
+    """Find the edges of the text in a scan.
+
+    OCR reads the white titles above the text differently every time.
+    """
+    text = [[line for line in lines if streams.is_main(line)] for lines in pages]
+    tops = sorted(min(line.area.y0 for line in lines) for lines in text if lines)
+    streams.text_top = tops[len(tops) // 20] - 0.8 * streams.main.size
+    lefts = sorted(line.left for lines in text for line in lines)
+    rights = sorted(line.right for lines in text for line in lines)
+    streams.text_sides = lefts[len(lefts) // 50], rights[-len(rights) // 50]
+
+
+def learn_heading_sizes(streams: Streams, pages: list[list[Line]]) -> None:
+    """A few headings of the same kind can be set in a slightly different size."""
     kinds: dict[bool, Counter[float]] = {}
     for line in (line for lines in pages for line in lines):
         if streams.is_heading(line) and ENUMERATOR.match(line.text):
             kinds.setdefault(line.text[0].isdigit(), Counter())[line.style.size] += 1
     streams.numbered_sizes = {k: c.most_common(1)[0][0] for k, c in kinds.items()}
-    streams.sections = find_sections(streams, heads_by_page)
-    streams.page_numbers = {k for k, n in numbers.items() if n >= MIN_PAGE_NUMBERS}
-    for _, title, number in document.get_toc():
-        streams.outline.setdefault(number - 1, set()).add(plain(title))
-    return streams
 
 
 def find_sections(

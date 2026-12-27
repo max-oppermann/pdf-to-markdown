@@ -8,6 +8,8 @@ dist/
 # Textbooks with everything made from them: Markdown, images and cards
 /books/
 /Claude outputs/
+# Pages of real books for the tests, which are under copyright
+/tests/books/
 
 *.pdf
 *-images/

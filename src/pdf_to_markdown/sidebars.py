@@ -47,6 +47,7 @@ from .columns import (
     split_paragraphs,
     write_table,
 )
+from .safety import warn_about_page
 from .scans import Scan
 from .streams import (
     CAPTION_NUMBER,
@@ -82,6 +83,7 @@ INDEX_ENTRY = re.compile(
 )
 MIN_INDEX_ENTRIES = 8
 MAX_CELL = 160  # letters in a table within the main text
+MIN_FILLED = 0.4  # share of its cells
 YEAR_IN_TEXT = re.compile(r"(?<!\d)1\d{3}(?: ?[-–/] ?\d{2,4})?(?!\d)")
 YEARS = re.compile(r"\d{4}(\s?[-–]\s?\d{4})?")
 YEAR = re.compile(r"\d{4}(?: ?[-–/] ?\d{2,4})?")
@@ -141,7 +143,10 @@ def is_date(line: Line) -> bool:
 
 def is_running_text(cells: list[list[str]]) -> bool:
     """Whether a supposed timeline is just text in columns."""
-    return len(cells) < 4 or any(len(cell) > MAX_CELL for row in cells for cell in row)
+    every = [cell for row in cells for cell in row]
+    # Lines with wide spaces fall into pieces, which end up in many columns.
+    filled = sum(map(bool, every)) / len(every)
+    return len(cells) < 4 or filled < MIN_FILLED or max(map(len, every)) > MAX_CELL
 
 
 def find_cut_lines(page: Page, box: tuple, lines: list[Line]) -> list[Line]:
@@ -357,16 +362,7 @@ def arrange_group(
     group: list[Line], page: Page, streams: Streams
 ) -> list[list[Paragraph]]:
     """The boxes in one area, each as its paragraphs."""
-    starts: dict[int, pymupdf.Rect] = {}
-    for icon in page.icons:
-        beside = [
-            line
-            for line in group
-            if overlap(line.area.y0, line.area.y1, icon.y0, icon.y1) > 2
-            and 0 < line.left - icon.x1 < 30
-        ]
-        if beside:
-            starts[id(min(beside, key=lambda line: line.base))] = icon
+    starts = find_box_starts(group, page)
     boxes: list[list[Paragraph]] = []
     found = find_table(leave_out_notes(group), main=False)
     table = (
@@ -384,34 +380,7 @@ def arrange_group(
             if not part:
                 continue
             titled = id(part[0]) in starts
-            title, rest = split_title(part) if titled else ([], part)
-            paragraphs = split_paragraphs(rest, streams, main=False)
-            colors = Counter(line.color for line in group)
-            usual = colors.most_common(1)[0][0]
-            if len(group) < 4 or colors[streams.color] > 0.2 * len(group):
-                usual = streams.color
-            for paragraph in paragraphs:
-                lines = paragraph.lines
-                if len(paragraph.text) < MAX_HEADING_LENGTH and (
-                    all(line.color != usual for line in lines)
-                    or all(streams.is_heading(line) for line in lines)
-                ):
-                    make_bold([span for line in lines for span in line.spans])
-            if title:
-                make_bold([span for line in title for span in line.spans])
-                paragraphs.insert(0, Paragraph(title))
-            elif titled and paragraphs:
-                # The term that the box explains stands out by its colour.
-                spans = [span for line in paragraphs[0].lines for span in line.spans]
-                make_bold(
-                    [
-                        span
-                        for span in spans
-                        if span["color"] != usual and letters(span["text"]) >= 2
-                    ]
-                )
-            for paragraph in paragraphs:
-                paragraph.marker = BOX
+            paragraphs = arrange_box(part, group, streams, titled=titled)
             apart = begin and not titled  # what follows below another box
             if titled or apart or not boxes:
                 boxes.append(paragraphs)
@@ -421,15 +390,71 @@ def arrange_group(
                 if is_unfinished(boxes[-1]) and not is_title(paragraphs[0]):
                     paragraphs[0].marker = BOX_CONTINUED  # in the next column
                 boxes[-1] += paragraphs
-    if table and boxes:
-        above = [p for p in boxes[-1] if p.box.y0 < table.box.y0]
-        boxes[-1].insert(len(above), table)
-        if not above:
-            table.marker, boxes[-1][1].marker = boxes[-1][1].marker, BOX
-    elif table:
+    if table:
+        insert_table(table, boxes)
+    return boxes
+
+
+def find_box_starts(group: list[Line], page: Page) -> set[int]:
+    """The identities of the lines beside an icon, which start a new box."""
+    starts: set[int] = set()
+    for icon in page.icons:
+        beside = [
+            line
+            for line in group
+            if overlap(line.area.y0, line.area.y1, icon.y0, icon.y1) > 2
+            and 0 < line.left - icon.x1 < 30
+        ]
+        if beside:
+            starts.add(id(min(beside, key=lambda line: line.base)))
+    return starts
+
+
+def arrange_box(
+    part: list[Line], group: list[Line], streams: Streams, *, titled: bool
+) -> list[Paragraph]:
+    """The paragraphs of a box, or of a part of it, with its titles in bold."""
+    title, rest = split_title(part) if titled else ([], part)
+    paragraphs = split_paragraphs(rest, streams, main=False)
+    colors = Counter(line.color for line in group)
+    usual = colors.most_common(1)[0][0]
+    if len(group) < 4 or colors[streams.color] > 0.2 * len(group):
+        usual = streams.color
+    for paragraph in paragraphs:
+        lines = paragraph.lines
+        if len(paragraph.text) < MAX_HEADING_LENGTH and (
+            all(line.color != usual for line in lines)
+            or all(streams.is_heading(line) for line in lines)
+        ):
+            make_bold([span for line in lines for span in line.spans])
+    if title:
+        make_bold([span for line in title for span in line.spans])
+        paragraphs.insert(0, Paragraph(title))
+    elif titled and paragraphs:
+        # The term that the box explains stands out by its colour.
+        spans = [span for line in paragraphs[0].lines for span in line.spans]
+        make_bold(
+            [
+                span
+                for span in spans
+                if span["color"] != usual and letters(span["text"]) >= 2
+            ]
+        )
+    for paragraph in paragraphs:
+        paragraph.marker = BOX
+    return paragraphs
+
+
+def insert_table(table: Paragraph, boxes: list[list[Paragraph]]) -> None:
+    """Put the table of a box in its place, or into a box of its own."""
+    if not boxes:
         table.marker = BOX_START
         boxes.append([table])
-    return boxes
+        return
+    above = [p for p in boxes[-1] if p.box.y0 < table.box.y0]
+    boxes[-1].insert(len(above), table)
+    if not above:
+        table.marker, boxes[-1][1].marker = boxes[-1][1].marker, BOX
 
 
 def is_title(paragraph: Paragraph) -> bool:
@@ -471,23 +496,41 @@ class Arranger:
         streams = self.streams
         lines = read_lines(blocks)
         if streams.scanned:
-            pictures = [
-                pymupdf.Rect(box[:4]) for box in page.boxes if box[4] == "picture"
-            ]
-            lines = [
-                line
-                for line in lines
-                if not streams.is_noise(
-                    line,
-                    any((l.tl + l.br) / 2 in p for l in [line.area] for p in pictures),
-                )
-            ]
+            lines = self._leave_out_noise(lines, page)
         if not any(map(self._is_text, lines)) and any(
             not streams.is_running_head(line) and not line.is_unreadable
             for line in lines
         ):
             return None  # a title page, or text from OCR
 
+        result, rest = self._take_headers(lines, page)
+        tables, pictures, rest = self._take_tables(rest, page)
+        rest = [line for line in rest if not line.is_unreadable]
+        captions = self._find_captions(rest, page)
+        taken = {id(line) for caption in captions for line in caption.lines}
+        rest = [line for line in rest if id(line) not in taken]
+        main, side = self._separate(rest)
+        result += self._arrange_main(main, tables, page)
+        result += self._arrange_side(side, tables, page)
+        return result + pictures + captions
+
+    def _leave_out_noise(self, lines: list[Line], page: Page) -> list[Line]:
+        """Leave out what OCR has read in the pictures of a scan."""
+        pictures = [pymupdf.Rect(box[:4]) for box in page.boxes if box[4] == "picture"]
+        return [
+            line
+            for line in lines
+            if not self.streams.is_noise(
+                line,
+                any((line.area.tl + line.area.br) / 2 in area for area in pictures),
+            )
+        ]
+
+    def _take_headers(
+        self, lines: list[Line], page: Page
+    ) -> tuple[list[Paragraph], list[Line]]:
+        """Running heads and page numbers, and the lines that remain."""
+        streams = self.streams
         result: list[Paragraph] = []
         rest: list[Line] = []
         for line in lines:
@@ -504,40 +547,52 @@ class Arranger:
                 result.append(Paragraph([line], "", "page-header"))
             else:
                 rest.append(line)
+        return result, rest
 
+    def _take_tables(
+        self, rest: list[Line], page: Page
+    ) -> tuple[list[Paragraph], list[Paragraph], list[Line]]:
+        """The tables and pictures of layout analysis, and the lines that remain."""
         tables, pictures = [], []
         for box in page.boxes:
             area = pymupdf.Rect(box[:4])
             inside = [l for l in rest if (l.area.tl + l.area.br) / 2 in area]
-            labels = [
-                l for l in inside if not self._is_book_text(l) or letters(l.text) < 3
-            ]
-            if box[4] == "table":
-                figure = sum(line.is_unreadable for line in inside) > 0.3 * len(inside)
-                if figure or not inside or is_index(inside) or is_cut_apart(page, box):
-                    continue
-                main = any(map(streams.is_main, inside))
-                if streams.scanned:
-                    if main and sum(is_date(line) for line in inside) >= MIN_DATES:
-                        continue  # a timeline, which is completed below
-                    if find_table(leave_out_notes(inside), main=main):
-                        continue  # which finds the cells, instead of guessing lines
-                titles_in_table = find_cut_lines(page, box, inside)
-                if titles_in_table or main:
-                    # Its columns run through a title above it, or entries share a row.
-                    below = [l for l in inside if l not in titles_in_table]
-                    found = find_table(below, main=main)
-                    if found and not (main and len(page_columns(found)) > 3):
-                        continue
+            if box[4] == "table" and self._is_table(box, inside, page):
                 tables.append(Paragraph(inside, "", "table", area))
                 rest = [line for line in rest if line not in inside]
             elif box[4] == "picture":
+                labels = [
+                    line
+                    for line in inside
+                    if not self._is_book_text(line) or letters(line.text) < 3
+                ]
                 rest = [line for line in rest if line not in labels]
                 labels = [line for line in labels if not line.is_unreadable]
                 pictures.append(Paragraph(labels, "", "picture", area))
-        rest = [line for line in rest if not line.is_unreadable]
+        return tables, pictures, rest
 
-        side = [line for line in rest if streams.is_side(line)]
+    def _is_table(self, box: tuple, inside: list[Line], page: Page) -> bool:
+        """Whether layout analysis is right about a table and its cells."""
+        figure = sum(line.is_unreadable for line in inside) > 0.3 * len(inside)
+        if figure or not inside or is_index(inside) or is_cut_apart(page, box):
+            return False
+        main = any(map(self.streams.is_main, inside))
+        if self.streams.scanned:
+            if main and sum(is_date(line) for line in inside) >= MIN_DATES:
+                return False  # a timeline, which is completed later
+            if find_table(leave_out_notes(inside), main=main):
+                return False  # which finds the cells, instead of guessing lines
+        titles_in_table = find_cut_lines(page, box, inside)
+        if titles_in_table or main:
+            # Its columns run through a title above it, or entries share a row.
+            below = [line for line in inside if line not in titles_in_table]
+            found = find_table(below, main=main)
+            if found and not (main and len(page_columns(found)) > 3):
+                return False
+        return True
+
+    def _find_captions(self, lines: list[Line], page: Page) -> list[Paragraph]:
+        side = [line for line in lines if self.streams.is_side(line)]
         in_tables: list[Line] = []  # where a number starts no caption
         for group in group_by_panel(side, page.panels):
             found = find_table(leave_out_notes(group), main=False)
@@ -546,7 +601,7 @@ class Arranger:
                 in_tables += found
         captions = find_captions(
             [line for line in side if line not in in_tables],
-            streams,
+            self.streams,
             self.used_captions,
         )
         numbers = [int(caption.text[:3]) for caption in captions]
@@ -557,12 +612,7 @@ class Arranger:
         ):
             self.used_captions.clear()  # a new part of the book
         self.used_captions += numbers
-        taken = {id(line) for caption in captions for line in caption.lines}
-        rest = [line for line in rest if id(line) not in taken]
-        main, side = self._separate(rest)
-        result += self._arrange_main(main, tables, page)
-        result += self._arrange_side(side, tables, page)
-        return result + pictures + captions
+        return captions
 
     def mark_page_headers(self, page: Page, blocks: list[dict], boxes: list) -> list:
         """Find the running heads and page numbers on a page left to layout analysis."""
@@ -640,42 +690,13 @@ class Arranger:
     ) -> list[Paragraph]:
         streams = self.streams
         result: list[Paragraph] = []
-        # A heading in the margin belongs to the paragraph beside it.
-        margin = [
-            line
-            for line in main
-            if streams.is_heading(line)
-            and not any(
-                streams.is_main(other)
-                and overlap(line.left, line.right, other.left, other.right) > 0
-                for other in main
-            )
-            and any(
-                streams.is_main(other)
-                and abs(line.base - other.base) < 2
-                and other.left - line.right < 60
-                and other.left > line.right
-                for other in main
-            )
-        ]
+        margin = self._find_margin_headings(main)
         body = [line for line in main if line not in margin]
-        text = [
-            line
-            for line in body
-            if streams.is_main(line) or streams.scanned and is_date(line)
-        ]
-        dated = self.scan and sum(map(is_date, text)) >= MIN_DATES
-        if dated:
-            text = self._complete_timeline(page.number, text)
-        share = 0.2 if dated else 0.4  # as lines can be missing
-        lines = [] if is_index(text) else find_table(text, main=True, share=share)
-        cells = write_table(lines, main=True) if lines else []
-        if cells and not is_running_text(cells):
-            result.append(Paragraph(lines, cells=cells))
-            body = [line for line in body if line not in lines]
+        if table := self._find_main_table(body, page):
+            result.append(table)
+            body = [line for line in body if line not in table.lines]
             self.main_open = False
         for column in split_columns(body) if body else []:
-            edge = min(line.left for line in column)
             for index, paragraph in enumerate(
                 split_paragraphs(column, streams, main=True)
             ):
@@ -698,31 +719,83 @@ class Arranger:
                     ):  # a title and its subtitle
                         above.lines += paragraph.lines
                         continue
-                elif (
-                    index == 0
-                    and self.main_open
-                    and (
-                        first.left - edge < 4
-                        # the rest of an indented entry in a list
-                        or first.text[:1].islower()
-                        and (self.last_text.endswith("-") or self.last_is_entry)
-                        and not SENTENCE_END.search(self.last_text)
-                    )
-                ):
-                    ended = SENTENCE_END.search(self.last_text)
-                    if has_short_entries(column) or has_hanging_indents(
-                        column, main=True
-                    ):
-                        continues = self.last_text.endswith("-")
-                    else:
-                        continues = streams.indented or not ended
-                    if continues:
-                        paragraph.marker = CONTINUED
+                elif index == 0 and self._continues_last(first, column):
+                    paragraph.marker = CONTINUED
                 self.main_open = not heading
                 self.last_text = paragraph.text
                 self.last_is_entry = bool(ENUMERATOR.match(paragraph.text))
                 result.append(paragraph)
-        for paragraph in result:
+        self._set_levels(result, page)
+        for table in tables:
+            if any(map(streams.is_side, table.lines)):
+                continue
+            place = sum(p.box.y0 < table.area.y0 for p in result)
+            result.insert(place, table)
+            self.main_open = False
+        return result
+
+    def _find_margin_headings(self, main: list[Line]) -> list[Line]:
+        """Headings in the margin, which belong to the paragraph beside them."""
+        streams = self.streams
+        return [
+            line
+            for line in main
+            if streams.is_heading(line)
+            and not any(
+                streams.is_main(other)
+                and overlap(line.left, line.right, other.left, other.right) > 0
+                for other in main
+            )
+            and any(
+                streams.is_main(other)
+                and abs(line.base - other.base) < 2
+                and other.left - line.right < 60
+                and other.left > line.right
+                for other in main
+            )
+        ]
+
+    def _find_main_table(self, body: list[Line], page: Page) -> Paragraph | None:
+        """A table or timeline in the main text that has no lines around its cells."""
+        streams = self.streams
+        text = [
+            line
+            for line in body
+            if streams.is_main(line) or streams.scanned and is_date(line)
+        ]
+        dated = self.scan and sum(map(is_date, text)) >= MIN_DATES
+        if dated:
+            text = self._complete_timeline(page.number, text)
+        share = 0.2 if dated else 0.4  # as lines can be missing
+        lines = [] if is_index(text) else find_table(text, main=True, share=share)
+        cells = write_table(lines, main=True) if lines else []
+        if not cells or is_running_text(cells):
+            return None
+        return Paragraph(lines, cells=cells)
+
+    def _continues_last(self, first: Line, column: list[Line]) -> bool:
+        """Whether a column goes on with the last paragraph of the one before."""
+        if not self.main_open:
+            return False
+        ended = SENTENCE_END.search(self.last_text)
+        hyphenated = self.last_text.endswith("-")
+        at_edge = first.left - min(line.left for line in column) < 4
+        # the rest of an indented entry in a list
+        rest_of_entry = (
+            first.text[:1].islower()
+            and (hyphenated or self.last_is_entry)
+            and not ended
+        )
+        if not at_edge and not rest_of_entry:
+            return False
+        if has_short_entries(column) or has_hanging_indents(column, main=True):
+            return hyphenated
+        return self.streams.indented or not ended
+
+    def _set_levels(self, paragraphs: list[Paragraph], page: Page) -> None:
+        """Give headings of the same kind the same size, which decides on the level."""
+        streams = self.streams
+        for paragraph in paragraphs:
             if paragraph.kind != "section-header":
                 continue
             text = paragraph.text
@@ -733,13 +806,6 @@ class Arranger:
                 self._enlarge(
                     paragraph.lines, streams.numbered_sizes[text[0].isdigit()]
                 )
-        for table in tables:
-            if any(map(streams.is_side, table.lines)):
-                continue
-            place = sum(p.box.y0 < table.area.y0 for p in result)
-            result.insert(place, table)
-            self.main_open = False
-        return result
 
     def _complete_timeline(self, number: int, lines: list[Line]) -> list[Line]:
         """Add the dates of a timeline in a scan that OCR has overlooked before."""
@@ -773,18 +839,16 @@ class Arranger:
         base, size = beside.base, beside.style.size
         area = (left, base - size, right, base + 0.4 * size)
         # A wrong year would be worse than none.
-        read = Counter(
-            year[0]
-            for inset in (0, 2, 4)
-            if (
-                year := YEAR_IN_TEXT.search(
-                    self.scan.read(number, area_in(area, inset))
-                )
-            )
-        )
-        text, votes = max(read.items(), key=lambda item: item[1], default=("", 0))
-        if votes < 2:
+        votes: Counter[str] = Counter()
+        for inset in (0, 2, 4, 1, 3, 5):
+            text = self.scan.read(number, area_in(area, inset))
+            if year := YEAR_IN_TEXT.search(text):
+                votes[year[0]] += 1
+                if votes[year[0]] == 2:
+                    break
+        else:
             return None
+        text = year[0]
         span = beside.spans[0] | {"text": text, "origin": (left + 4, base)}
         span["bbox"] = (left + 4, area[1], right - 4, base)
         return Line([{"spans": [span], "bbox": span["bbox"]}], beside.block)
@@ -922,6 +986,15 @@ def arranged_pages(
     def arrange(page_rect, blocks, boxes, **options) -> list:
         page = current["page"]
         chunks.clear()
+        try:
+            return arrange_page(page, page_rect, blocks, boxes, **options)
+        except Exception as error:  # whatever it is, the other pages can go on
+            warn_about_page(page.number, error)
+            chunks.clear()
+            markers.pop(page.number, None)
+            return sort_boxes(page_rect, blocks, boxes, **options)
+
+    def arrange_page(page, page_rect, blocks, boxes, **options) -> list:
         panels, icons = scan.areas(page) if scan else find_panels(page)
         info = Page(
             page.number,

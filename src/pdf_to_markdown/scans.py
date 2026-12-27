@@ -22,13 +22,15 @@ import numpy as np
 import pymupdf
 
 from .ocr import read_text
+from .safety import warn_about_page
 
 INVISIBLE = 3  # how text is drawn that only lies behind an image
 SAMPLE = 40  # pages
 IMAGE_DPI = 144
 SERIFS = re.compile(
     r"palatino|times|antiqua|bookman|garamond|georgia|century(?!gothic)|cambria"
-    r"|constantia|sylfaen|(?<!sans)serif",
+    r"|constantia|sylfaen|nimbusrom|minion|caslon|baskerville|bodoni|didot|charter"
+    r"|(?<!sans)serif",
     re.IGNORECASE,
 )
 SERIF_FONT, SANS_FONT = "ScanSerif", "ScanSans"
@@ -89,6 +91,7 @@ class Scan:
         self.colors: dict[tuple, int] = {}
         self.icons: dict[int, list[pymupdf.Rect]] = {}
         self.paused = False
+        self.unreadable: set[int] = set()  # pages that keep their stored text
         self.look_at_image = False  # which takes time, until the pages are arranged
         self.words: Counter[str] = Counter()
         for page in document:
@@ -210,11 +213,15 @@ class Scan:
             for line in block.get("lines", []):
                 self.correct(line, above)
                 above = line_text(line)
+                # Where OCR takes words for bold, it is wrong about the numbers as well.
+                bold = any(
+                    span["flags"] & BOLD and has_words(span) for span in line["spans"]
+                )
                 line["spans"] = [
                     part
                     for span in line["spans"]
                     if span["chars"]
-                    for part in self._restyle(page, span)
+                    for part in self._restyle(page, span, keep_bold=not bold)
                 ]
 
     def drop_icons(self, page: pymupdf.Page, blocks: list[dict]) -> None:
@@ -375,10 +382,12 @@ class Scan:
             return space > size
         light = self.light(page, area)
         blank = (light > np.median(light) - 60).mean(axis=0) > 0.94
-        widest = run = 0
-        for is_blank in blank:
+        scale = 72 / IMAGE_DPI
+        widest = run = end = 0
+        for column, is_blank in enumerate(blank, start=1):
             run = run + 1 if is_blank else 0
-            widest = max(widest, run)
+            if run > widest:
+                widest, end = run, column
         # OCR has kept the words of two columns apart already.
         apart = 1.4 if left["line"] == right["line"] else 0.7
         if not SERIFS.search(left["font"]):
@@ -386,7 +395,22 @@ class Scan:
         text = "".join(char["c"] for char in left["chars"]).strip()
         if re.fullmatch(r"\d{1,2}\.", text):
             apart = 1.6  # "27. Mai"
-        return widest * 72 / IMAGE_DPI > apart * size
+        if widest * scale <= apart * size:
+            return False
+        # The space between two columns goes on above or below the line, whereas other
+        # words stand there in a text whose lines are set loosely.
+        x0, x1 = area[0] + (end - widest) * scale, area[0] + end * scale
+        return any(
+            self.widest_blank(page, (x0, y0, x1, y1)) > 0.7 * size
+            for y0, y1 in ((a[1] - size, a[3]), (a[1], a[3] + size))
+        )
+
+    def widest_blank(self, page: pymupdf.Page, area: tuple) -> float:
+        """The width of the widest strip in an area that has no ink from top to bottom."""
+        light = self.light(page, area)
+        ink = (light < np.median(light) - 60).any(axis=0)
+        edges = np.flatnonzero(np.concatenate([[True], ink, [True]]))
+        return (np.diff(edges).max() - 1) * 72 / IMAGE_DPI
 
     def read(self, number: int, area: tuple) -> str:
         """What is printed in an area, where the text layer has nothing."""
@@ -409,19 +433,20 @@ class Scan:
         """Correct typical mistakes of OCR, going by the other words of the book."""
         chars = [char for span in line["spans"] for char in span["chars"]]
         text = "".join(char["c"] for char in chars)
-        dropped: set[int] = set()
-        for match in re.finditer(r"(?<!\S)-(?!\S)", text):
-            if 0 < match.start():
-                chars[match.start()]["c"] = "–"
-        for match in DAY.finditer(text):
-            for n in range(*match.span()):
-                chars[n]["c"] = text[n].translate(DIGITS)
+        # Each step goes by the text as it was read, not by what the others changed.
+        correct_signs(text, chars)
+        dropped = self._correct_words(text, chars) | self._find_wrong_spaces(text)
         if line["spans"] and SERIFS.search(line["spans"][0]["font"]):
-            for match in re.finditer(r"(?<!\S)(\S) ?(?=[^\W\d_])", text):
-                if match[1] in ARROWS:
-                    dropped |= set(range(*match.span()))
-        for match in re.finditer(r"(?<![\w-])öl(?= auf )", text):
-            chars[match.start()]["c"] = "Ö"
+            dropped |= find_arrows(text)
+        self._correct_rest_of_word(text, chars, above)
+        if dropped:
+            gone = {id(chars[n]) for n in dropped}
+            for span in line["spans"]:
+                span["chars"] = [c for c in span["chars"] if id(c) not in gone]
+
+    def _correct_words(self, text: str, chars: list[dict]) -> set[int]:
+        """Replace letters that OCR confuses. Returns the places of superfluous ones."""
+        dropped: set[int] = set()
         for match in WORD.finditer(text):
             word = match[0]
             if word[0] in UMLAUTS:
@@ -443,6 +468,14 @@ class Scan:
                     if similar and self.words[other] >= COMMON:
                         chars[place]["c"] = similar
                         break
+        for match in re.finditer(r"\bI[iIl]{1,2}\b", text):  # "Kapitel Iii"
+            for n in range(*match.span()):
+                chars[n]["c"] = "I"
+        return dropped
+
+    def _find_wrong_spaces(self, text: str) -> set[int]:
+        """The places of spaces inside of words and numbers."""
+        dropped: set[int] = set()
         for match in SPACED_NUMBER.finditer(text):
             digits = match[0].replace(" ", "")
             if digits not in "123456789":  # the heads of columns
@@ -453,9 +486,6 @@ class Scan:
             if self.words[letters] or len(letters) > 7:
                 spaces = re.finditer(" ", match[0])
                 dropped |= {match.start() + space.start() for space in spaces}
-        for match in re.finditer(r"\bI[iIl]{1,2}\b", text):  # "Kapitel Iii"
-            for n in range(*match.span()):
-                chars[n]["c"] = "I"
         for match in re.finditer(r"([^\W\d_]+)( )(?=([^\W\d_]+))", text):
             first, second = match[1], match[3]
             joined = self.words[first + second]
@@ -463,7 +493,10 @@ class Scan:
                 self.words[first], self.words[second]
             ):
                 dropped.add(match.start(2))
-        # "sehen" at the start of a line is often the end of "deutschen".
+        return dropped
+
+    def _correct_rest_of_word(self, text: str, chars: list[dict], above: str) -> None:
+        """At the start of a line, "sehen" is often the end of "deutschen"."""
         start = re.match(r"\s*(s)eh(\w*)", text)
         before = re.search(r"([^\W\d_]+)-\s*$", above)
         if start and before:
@@ -473,12 +506,10 @@ class Scan:
                 self.words[before[1] + rest] or before[1][-1] in "itndlrzkpuea"
             ):
                 chars[start.start(1) + 1]["c"] = "c"
-        if dropped:
-            gone = {id(chars[n]) for n in dropped}
-            for span in line["spans"]:
-                span["chars"] = [c for c in span["chars"] if id(c) not in gone]
 
-    def _restyle(self, page: pymupdf.Page, span: dict) -> list[dict]:
+    def _restyle(
+        self, page: pymupdf.Page, span: dict, *, keep_bold: bool
+    ) -> list[dict]:
         serif = bool(SERIFS.search(span["font"]))
         usual = self.serif if serif else self.sans
         size = span["size"]
@@ -486,9 +517,8 @@ class Scan:
             size = usual
         else:
             size = round(size * 2) / 2
-        text = "".join(char["c"] for char in span["chars"])
         flags, print_flags = span["flags"], span["char_flags"]
-        if sum(map(str.isalpha, text)) > 2:  # numbers in an index are reliable
+        if has_words(span) or not keep_bold:  # but numbers in an index are reliable
             flags &= ~BOLD
             print_flags &= ~BOLD_PRINT
         look = span | {
@@ -531,8 +561,14 @@ class Scan:
         def raw(textpage, *args, **options) -> dict:
             content = extract_letters(textpage, *args, **options)
             number = getattr(getattr(textpage, "parent", None), "number", None)
-            if number is not None and not self.paused:
+            if number is None or number in self.unreadable or self.paused:
+                return content
+            try:
                 self.restyle(self.document[number], content["blocks"])
+            except Exception as error:  # whatever it is, the other pages can go on
+                warn_about_page(number, error)
+                self.unreadable.add(number)
+                content = extract_letters(textpage, *args, **options)
             return content
 
         def plain(textpage, *args, **options) -> dict:
@@ -551,6 +587,10 @@ class Scan:
             mock.patch.object(pymupdf.TextPage, "extractDICT", plain),
         ):
             yield
+
+
+def has_words(span: dict) -> bool:
+    return sum(char["c"].isalpha() for char in span["chars"]) > 2
 
 
 def ink_of(chars: list[dict]) -> list[dict]:
@@ -576,6 +616,34 @@ def make_line(words: list[dict]) -> dict:
     return {"spans": spans, "bbox": union(spans), "wmode": 0, "dir": (1.0, 0.0)}
 
 
+def correct_signs(text: str, chars: list[dict]) -> None:
+    """Correct dashes, the digits of dates and the like, which need no vocabulary."""
+    for match in re.finditer(r"(?<!\S)-(?!\S)", text):
+        if 0 < match.start():
+            chars[match.start()]["c"] = "–"
+    for match in DAY.finditer(text):
+        for n in range(*match.span()):
+            chars[n]["c"] = text[n].translate(DIGITS)
+    for match in re.finditer(r"(?<![\w-])öl(?= auf )", text):
+        chars[match.start()]["c"] = "Ö"
+
+
+def find_arrows(text: str) -> set[int]:
+    """The places of letters that are printed as arrows, with the space after them."""
+    return {
+        place
+        for match in re.finditer(r"(?<!\S)(\S) ?(?=[^\W\d_])", text)
+        if match[1] in ARROWS
+        for place in range(*match.span())
+    }
+
+
+def stands_alone(line: dict) -> bool:
+    """A page number beside the text, or a date beside what happened on that day."""
+    text = line_text(line).strip()
+    return text.isdecimal() or bool(DATE_START.fullmatch(text))
+
+
 def group_lines(lines: list[dict]) -> list[list[dict]]:
     """The lines that follow each other without a gap, as blocks."""
     blocks: list[list[dict]] = []
@@ -587,11 +655,20 @@ def group_lines(lines: list[dict]) -> list[list[dict]]:
             above = block[-1]
             a0, _, a1, _ = above["bbox"]
             other = above["spans"][0]
+            gap = baseline(line) - baseline(above)
+            below = 0.1 < gap < 1.75 * look["size"] and (
+                min(x1, a1) - max(x0, a0) > 0.5 * min(x1 - x0, a1 - a0)
+            )
+            beside = (
+                abs(gap) <= 0.1
+                and 0 < x0 - a1 < 1.3 * look["size"]
+                and not stands_alone(above)
+                and not stands_alone(line)
+            )
             if (
-                0 < baseline(line) - baseline(above) < 1.75 * look["size"]
+                (below or beside)
                 and serif == bool(SERIFS.search(other["font"]))
                 and abs(look["size"] - other["size"]) < 2
-                and min(x1, a1) - max(x0, a0) > 0.5 * min(x1 - x0, a1 - a0)
             ):
                 block.append(line)
                 break

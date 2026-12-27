@@ -52,7 +52,8 @@ def find_gutter(lines: list[Line]) -> float | None:
         # Lines above or below both columns do not matter.
         top = max(min(l.base for l in side) for side in (left, right))
         bottom = min(max(l.base for l in side) for side in (left, right))
-        few = min(len(left), len(right)) < 3  # maybe just a word that stands apart
+        # A loose line falls into pieces as well, but these stand in a single row.
+        few = min(len(left), len(right)) < 3 or bottom - top < 1.8 * lines[0].style.size
         crossing = sum(
             (few or top <= line.base <= bottom)
             and line.left < x - 0.5

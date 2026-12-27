@@ -263,6 +263,34 @@ PDF extraction is not perfect. Complex tables, mathematical notation, footnotes,
 multi-column layouts, and malformed embedded fonts may still need manual cleanup.
 Mathematics in the running text can lose accents and spaces.
 
+If a single page trips up the arranging of boxes, the conversion goes on. That page is then
+read like one of an ordinary book, and a warning names its number.
+
+## Tests
+
+```bash
+uv run pytest
+```
+
+This checks single rules, converts books that the tests draw themselves (a textbook with
+boxes, a scan of it and a novel) and makes sure that a new version of PyMuPDF still has the
+internal parts the converter replaces.
+
+It also compares pages of real books with what the converter made of them before. These are
+under copyright, so they are not in the repository: git ignores `tests/books`, and without
+them this part is skipped. To add pages of your own:
+
+```bash
+uv run python tests/add_book.py some-book "books/Some Book.pdf" 5 17-19 140
+```
+
+If a change to the code makes a difference, the test shows it. When it is an improvement,
+store the new result:
+
+```bash
+uv run pytest --accept
+```
+
 ## Licensing
 
 This repository's own code is available under the MIT License. Dependencies are
